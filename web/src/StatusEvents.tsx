@@ -3,6 +3,7 @@ import { Message } from "./Message";
 import { useEffect, useRef, useState } from "react";
 import { BACKGROUND_HEADER } from "./api";
 import { checkSignedIn, streamRetryDelay } from "./eventStream";
+import { t as translate, useI18n, type MessageKey } from "./i18n";
 import { StatusTime } from "./StatusJobsPanel";
 import { NodeStatusCards } from "./NodeHealth";
 import { appendChanges, CHANGE_ROW_LIMIT, nextChangeStreamFailureCount, readChanges, type StatusChange } from "./statusChanges";
@@ -13,18 +14,19 @@ const STREAM_LEASE_MS = 5 * 60_000;
 const SAMPLE_MS = 150;
 const ANNOUNCE_MS = 4000;
 
-const kindLabels: Record<string, string> = {
-  noaccess: "No access",
-  create: "Create", delete: "Delete", modify: "Modify", close_write: "Close after write", attrib: "Attribute change", move: "Move",
-  ready: "Watcher ready", error: "Stream error", reset: "Reset", overflow: "Overflow", offline: "Node offline", lagged: "Stream lagged",
+const kindLabelKeys: Record<string, MessageKey> = {
+  noaccess: "st.noAccess",
+  create: "st.evCreate", delete: "st.evDelete", modify: "st.evModify", close_write: "st.evCloseWrite", attrib: "st.evAttrib", move: "st.evMove",
+  ready: "st.evReady", error: "st.evError", reset: "st.evReset", overflow: "st.evOverflow", offline: "st.evOffline", lagged: "st.evLagged",
 };
 
 type ChangeRow = StatusChange & { id: number };
 
 function ChangeFeed({ url }: { url: string }) {
+  const { t } = useI18n();
   const [paused, setPaused] = useState(false);
   const [rows, setRows] = useState<ChangeRow[]>([]);
-  const [message, setMessage] = useState("Connecting…");
+  const [message, setMessage] = useState(() => translate("st.connecting"));
   const [streamError, setStreamError] = useState("");
   const [announcement, setAnnouncement] = useState({ count: 0, batch: 0 });
   const displayed = useRef<ChangeRow[]>([]);
@@ -58,7 +60,7 @@ function ChangeFeed({ url }: { url: string }) {
       if (stopped || current || retry !== undefined || document.hidden) return;
       const controller = new AbortController();
       current = controller;
-      setMessage("Connecting…");
+      setMessage(translate("st.connecting"));
       const lease = setTimeout(() => controller.abort(), STREAM_LEASE_MS);
       let reconnect = true;
       let live = false;
@@ -74,13 +76,13 @@ function ChangeFeed({ url }: { url: string }) {
             const error = await r.json().catch(() => null) as { error?: string } | null;
             if (current === controller) {
               setMessage("");
-              setStreamError(error?.error ?? `Change stream unavailable (HTTP ${r.status}).`);
+              setStreamError(error?.error ?? translate("st.changeStreamUnavailable", { status: r.status }));
             }
           }
           return;
         }
         if (current !== controller) return;
-        setMessage("Live");
+        setMessage(translate("st.live"));
         setStreamError("");
         live = true;
         await readChanges(r.body, (event) => {
@@ -88,11 +90,11 @@ function ChangeFeed({ url }: { url: string }) {
           if (event.cursor && event.kind !== "lagged") cursor.current = event.cursor;
           if (event.kind === "offline" || event.kind === "error") {
             live = false;
-            setMessage(event.kind === "offline" ? "Node offline. Waiting for its stream…" : "");
-            setStreamError(event.kind === "error" ? event.error ?? "The node refused the stream." : "");
+            setMessage(event.kind === "offline" ? translate("st.nodeOfflineWaiting") : "");
+            setStreamError(event.kind === "error" ? event.error ?? translate("st.nodeRefusedStream") : "");
           } else if (!live && event.cursor && event.kind !== "lagged") {
             live = true;
-            setMessage("Live");
+            setMessage(translate("st.live"));
             setStreamError("");
           }
           if (event.kind === "ping") return;
@@ -101,12 +103,12 @@ function ChangeFeed({ url }: { url: string }) {
           pending.current.push({ ...event, id: ++nextId.current });
         });
         if (current === controller) {
-          setMessage("Connection ended. Reconnecting…");
+          setMessage(translate("st.connEnded"));
           void checkSignedIn();
         }
       } catch (error) {
         readError = error;
-        if (current === controller) setMessage("Reconnecting…");
+        if (current === controller) setMessage(translate("st.reconnecting"));
       } finally {
         clearTimeout(lease);
         if (current === controller) {
@@ -155,57 +157,61 @@ function ChangeFeed({ url }: { url: string }) {
 
   return (
     <>
-      <div className="sr-only" role="log" aria-label="New file and folder events" aria-relevant="additions">
-        {announcement.count > 0 && <span key={announcement.batch}>{announcement.count} new {announcement.count === 1 ? "event" : "events"}</span>}
+      <div className="sr-only" role="log" aria-label={t("st.newEventsAria")} aria-relevant="additions">
+        {announcement.count > 0 && <span key={announcement.batch}>{announcement.count === 1 ? t("st.newEventOne") : t("st.newEventMany", { count: announcement.count })}</span>}
       </div>
       <div className="status-event-toolbar">
-        <p role="status">{paused ? "Paused" : message}</p>
-        <button type="button" onClick={() => setPaused(!paused)}>{paused ? "Resume" : "Pause"}</button>
-        <button type="button" onClick={clear}>Clear</button>
+        <p role="status">{paused ? t("st.paused") : message}</p>
+        <button type="button" onClick={() => setPaused(!paused)}>{paused ? t("st.resume") : t("st.pause")}</button>
+        <button type="button" onClick={clear}>{t("st.clear")}</button>
       </div>
       {streamError && !paused && <Message kind="error">{streamError}</Message>}
-      <p className="status-subtitle">Showing {rows.length} of up to {CHANGE_ROW_LIMIT} recent events</p>
-      {rows.length === 0 && <Message>No events received.</Message>}
-      <ul className="status-rows status-event-list" aria-label="Recent change events">
-        {rows.filter((event, i, all) => !(event.kind === "noaccess" && all[i + 1]?.kind === "noaccess")).reverse().map((event) => (
-          <li className="status-row status-event" key={event.id} title={event.kind === "noaccess" ? "You do not have access to this" : undefined}>
-            <div><strong>{kindLabels[event.kind] ?? event.kind}</strong>{event.path && <span className="status-subtitle"> · {event.dir ? "Folder" : "File"}</span>}</div>
-            {event.time !== undefined && <span className="status-subtitle"><StatusTime at={event.time} /></span>}
-            {event.kind === "noaccess" && <div className="status-event-path">You do not have access to this</div>}
-            <div className="status-event-path">{event.from && <><code>{event.from}</code> → </>}{event.path && <code>{event.path}</code>}{event.reason ?? event.error}</div>
-            {!!event.unwatched?.length && <div className="status-event-path">Unwatched mounts · {event.unwatched.join(", ")}</div>}
-          </li>
-        ))}
+      <p className="status-subtitle">{t("st.showingRecent", { count: rows.length, max: CHANGE_ROW_LIMIT })}</p>
+      {rows.length === 0 && <Message>{t("st.noEventsReceived")}</Message>}
+      <ul className="status-rows status-event-list" aria-label={t("st.recentEventsAria")}>
+        {rows.filter((event, i, all) => !(event.kind === "noaccess" && all[i + 1]?.kind === "noaccess")).reverse().map((event) => {
+          const kindKey = kindLabelKeys[event.kind];
+          return (
+            <li className="status-row status-event" key={event.id} title={event.kind === "noaccess" ? t("st.noAccessTooltip") : undefined}>
+              <div><strong>{kindKey ? t(kindKey) : event.kind}</strong>{event.path && <span className="status-subtitle"> · {event.dir ? t("st.folder") : t("st.file")}</span>}</div>
+              {event.time !== undefined && <span className="status-subtitle"><StatusTime at={event.time} /></span>}
+              {event.kind === "noaccess" && <div className="status-event-path">{t("st.noAccessTooltip")}</div>}
+              <div className="status-event-path">{event.from && <><code>{event.from}</code> → </>}{event.path && <code>{event.path}</code>}{event.reason ?? event.error}</div>
+              {!!event.unwatched?.length && <div className="status-event-path">{t("st.unwatchedMounts", { mounts: event.unwatched.join(", ") })}</div>}
+            </li>
+          );
+        })}
       </ul>
     </>
   );
 }
 
 export function StatusEvents({ route, navigate }: { route: StatusRoute; navigate: (route: StatusRoute) => void }) {
+  const { t } = useI18n();
   const [draft, setDraft] = useState({ prefix: route.prefix ?? "", glob: route.glob ?? "" });
   const url = route.node ? changesUrl(route.node, route) : null;
   return (
     <div className="status-section">
-      <div className="status-section-head"><ViewLede>File and folder changes from one node.</ViewLede></div>
-      {!url ? <Message>Select a node to open its event stream.</Message> : <>
+      <div className="status-section-head"><ViewLede>{t("st.eventsLede")}</ViewLede></div>
+      {!url ? <Message>{t("st.selectNodeEvents")}</Message> : <>
         <form className="status-filters" onSubmit={(e) => {
           e.preventDefault();
           navigate({ ...route, prefix: draft.prefix.trim() || undefined, glob: draft.glob.trim() || undefined });
         }}>
-          <label>Path prefix <input type="text" value={draft.prefix} maxLength={4096} placeholder="/work" onChange={(e) => setDraft({ ...draft, prefix: e.target.value })} /></label>
-          <label>Glob <input type="text" value={draft.glob} maxLength={4096} placeholder="*.log" onChange={(e) => setDraft({ ...draft, glob: e.target.value })} /></label>
-          <label>Kind <select value={route.kind ?? ""} onChange={(e) => navigate({ ...route, kind: CHANGE_KINDS.find((kind) => kind === e.target.value) })}>
-            <option value="">All kinds</option>{CHANGE_KINDS.map((kind) => <option key={kind} value={kind}>{kindLabels[kind]}</option>)}
+          <label>{t("st.pathPrefix")} <input type="text" value={draft.prefix} maxLength={4096} placeholder="/work" onChange={(e) => setDraft({ ...draft, prefix: e.target.value })} /></label>
+          <label>{t("st.glob")} <input type="text" value={draft.glob} maxLength={4096} placeholder="*.log" onChange={(e) => setDraft({ ...draft, glob: e.target.value })} /></label>
+          <label>{t("st.kindLabel")} <select value={route.kind ?? ""} onChange={(e) => navigate({ ...route, kind: CHANGE_KINDS.find((kind) => kind === e.target.value) })}>
+            <option value="">{t("st.allKinds")}</option>{CHANGE_KINDS.map((kind) => <option key={kind} value={kind}>{kindLabelKeys[kind] ? t(kindLabelKeys[kind]) : kind}</option>)}
           </select></label>
-          <label>Entry type <select value={route.type ?? ""} onChange={(e) => {
+          <label>{t("st.entryType")} <select value={route.type ?? ""} onChange={(e) => {
             const value = e.target.value;
             navigate({ ...route, type: value === "file" || value === "dir" ? value : undefined });
-          }}><option value="">Files and folders</option><option value="file">Files</option><option value="dir">Folders</option></select></label>
-          <button type="submit">Apply paths</button>
+          }}><option value="">{t("st.filesAndFolders")}</option><option value="file">{t("st.files")}</option><option value="dir">{t("st.folders")}</option></select></label>
+          <button type="submit">{t("st.applyPaths")}</button>
         </form>
         <ChangeFeed key={url} url={url} />
         {/* the watcher and the journal feed this stream: their health is shown here */}
-        <NodeStatusCards node={route.node!} sections={["watcher", "journal"]} label="Watcher and journal health" />
+        <NodeStatusCards node={route.node!} sections={["watcher", "journal"]} label={t("st.watcherJournalHealth")} />
       </>}
     </div>
   );

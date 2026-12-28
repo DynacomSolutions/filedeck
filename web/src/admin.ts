@@ -1,3 +1,5 @@
+import { t } from "./i18n/index.ts";
+
 /**
  * Calls to the hub's admin routes (server/src/auth/admin-routes.ts, sign-in on and administrators only). Each function writes its own
  * `fetch` with a literal URL and method, as in auth.ts, so the request guard's route test can read it. A password goes in the JSON body
@@ -57,7 +59,7 @@ async function reach(send: () => Promise<Response>): Promise<Response> {
   try {
     return await send();
   } catch {
-    throw new AdminError("Cannot reach the server", 0);
+    throw new AdminError(t("admin.err.cannotReach"), 0);
   }
 }
 
@@ -66,10 +68,10 @@ async function answer<T>(send: () => Promise<Response>): Promise<T> {
   const r = await reach(send);
   if (!r.ok) {
     const b = (await r.json().catch(() => null)) as { error?: unknown } | null;
-    throw new AdminError(typeof b?.error === "string" && b.error ? b.error : `The server answered ${r.status}`, r.status);
+    throw new AdminError(typeof b?.error === "string" && b.error ? b.error : t("admin.err.serverStatus", { status: r.status }), r.status);
   }
   return (await r.json().catch(() => {
-    throw new AdminError(`The server answered ${r.status} without data`, r.status);
+    throw new AdminError(t("admin.err.serverNoData", { status: r.status }), r.status);
   })) as T;
 }
 
@@ -140,9 +142,9 @@ export function viewAsSummary(target: { kind: "sys" | "virt"; name: string }): P
 /** The client's twin of the hub's system user name check (never root); the hub checks again and its text is what is shown. "" when fine. */
 export function systemUserProblem(raw: string): string {
   const name = raw.trim();
-  if (name === "") return "Give the system user's name.";
-  if (name === "root") return "root cannot be given sources here.";
-  if (!/^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}$/.test(name)) return "This is not a valid system user name.";
+  if (name === "") return t("admin.err.sysUserEmpty");
+  if (name === "root") return t("admin.err.sysUserRoot");
+  if (!/^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}$/.test(name)) return t("admin.err.sysUserInvalid");
   return "";
 }
 

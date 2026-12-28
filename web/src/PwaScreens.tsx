@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { brand } from "./brand";
 import { applyUpdate, checkForUpdate, useUpdateState } from "./pwa";
+import { useI18n } from "./i18n";
 
 /** How often the "hub not reachable" screen tries again by itself. */
 export const RETRY_MS = 15_000;
@@ -18,6 +19,7 @@ const Mark = () => (
  * gone). Tries again every RETRY_MS, when the browser goes online, and on "Try again".
  */
 export function HubUnreachable({ retry }: { retry: () => Promise<void> }) {
+  const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [tries, setTries] = useState(0);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -34,10 +36,10 @@ export function HubUnreachable({ retry }: { retry: () => Promise<void> }) {
   };
   useEffect(() => heading.current?.focus(), []);
   useEffect(() => {
-    const t = window.setInterval(run, RETRY_MS);
+    const tmr = window.setInterval(run, RETRY_MS);
     window.addEventListener("online", run);
     return () => {
-      window.clearInterval(t);
+      window.clearInterval(tmr);
       window.removeEventListener("online", run);
     };
   }, []);
@@ -45,13 +47,13 @@ export function HubUnreachable({ retry }: { retry: () => Promise<void> }) {
     <main className="signin">
       <div className="modal signin-form pwa-offline">
         <Mark />
-        <h1 ref={heading} tabIndex={-1}>{brand.name} hub not reachable</h1>
+        <h1 ref={heading} tabIndex={-1}>{t("pwa.unreachableTitle", { brand: brand.name })}</h1>
         <p className="signin-note">
-          This device cannot reach the {brand.name} hub. Check the network connection; the app opens as soon as the hub answers.
+          {t("pwa.unreachableBody", { brand: brand.name })}
         </p>
-        <p className="signin-note" role="status">{busy ? "Trying again..." : tries > 0 ? "Still not reachable. Trying again every 15 seconds." : "Trying again every 15 seconds."}</p>
+        <p className="signin-note" role="status">{busy ? t("pwa.tryingAgain") : tries > 0 ? t("pwa.stillUnreachable") : t("pwa.retryingEvery")}</p>
         <div className="modal-actions">
-          <button type="button" disabled={busy} onClick={run}><RefreshCw aria-hidden="true" /> Try again</button>
+          <button type="button" disabled={busy} onClick={run}><RefreshCw aria-hidden="true" /> {t("pwa.tryAgain")}</button>
         </div>
       </div>
     </main>
@@ -60,12 +62,13 @@ export function HubUnreachable({ retry }: { retry: () => Promise<void> }) {
 
 /** "A new version is ready" with Reload, at the bottom of the window; never reloads by itself. */
 export function UpdateBanner() {
+  const { t } = useI18n();
   const s = useUpdateState();
   if (s === "none") return null;
   return (
     <div className="pwa-update" role="status">
-      <span>{s === "ready" ? `A new version of ${brand.name} is ready.` : `${brand.name} was updated in another tab. Reload to use the new version.`}</span>
-      <button type="button" onClick={applyUpdate}><RefreshCw aria-hidden="true" /> Reload</button>
+      <span>{s === "ready" ? t("pwa.updateReady", { brand: brand.name }) : t("pwa.updatedOtherTab", { brand: brand.name })}</span>
+      <button type="button" onClick={applyUpdate}><RefreshCw aria-hidden="true" /> {t("pwa.reload")}</button>
     </div>
   );
 }

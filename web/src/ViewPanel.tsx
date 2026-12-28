@@ -17,6 +17,7 @@ import { diskTabLabel } from "./passwordPrompt";
 export { diskTabLabel };
 import type { Leaf, LeafView } from "./urlState";
 import type { StorageView } from "./storageSunburst";
+import { useT } from "./i18n";
 import "./status.css";
 import "./viewPanel.css";
 
@@ -24,10 +25,10 @@ const StorageSunburst = lazy(() => import("./StorageSunburst").then((module) => 
 
 /** What each view panel is called, and its icon. Every account may open every view: each shows only the nodes, drives and folders that account may open. */
 export const VIEWS = {
-  storage: { title: "Storage", Icon: HardDrive },
-  jobs: { title: "Job status", Icon: Activity },
-  events: { title: "Live events", Icon: Radio },
-} as const satisfies Record<LeafView["kind"], { title: string; Icon: typeof HardDrive }>;
+  storage: { titleKey: "view.storage" as const, title: "Storage", Icon: HardDrive },
+  jobs: { titleKey: "view.jobs" as const, title: "Job status", Icon: Activity },
+  events: { titleKey: "view.events" as const, title: "Live events", Icon: Radio },
+} as const satisfies Record<LeafView["kind"], { titleKey: "view.storage" | "view.jobs" | "view.events"; title: string; Icon: typeof HardDrive }>;
 
 const NO_JOBS_YET: JobsSnapshot = { jobs: {}, ops: [], compares: [], uploads: [], stale: new Set(), loading: true };
 
@@ -40,10 +41,11 @@ function JobsViewPanel({ explicitSnapshot, route, navigate }: { explicitSnapshot
 export const VIEW_ORDER = ["storage"] as const satisfies readonly LeafView["kind"][];
 
 /** the tabs of the Storage view */
-function storageTabs(node: string | null | undefined) {
-  const diskLabel = diskTabLabel(node);
+function storageTabs(node: string | null | undefined, t: ReturnType<typeof useT>) {
+  const diskLabel = node ? t("view.liveDisks") : t("view.diskPressure");
+  const mapLabel = t("view.storageMap");
   return [
-    { id: "map", label: "Storage map", content: <><MapIcon size={15} aria-hidden="true" /> Storage map</> },
+    { id: "map", label: mapLabel, content: <><MapIcon size={15} aria-hidden="true" /> {mapLabel}</> },
     { id: "disk", label: diskLabel, content: <><Gauge size={15} aria-hidden="true" /> {diskLabel}</> },
   ] as const;
 }
@@ -72,11 +74,13 @@ type Props = {
  * are part of the address. The sections are the ones the old status page showed; each reads and gives back a status route.
  */
 export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFolder, onClose, jobsSnapshot, onSwitch, onDock, dragProps, onPopOut }: Props) {
+  const t = useT();
   const section = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const { nodes, error } = useNodes();
   const view = leaf.view;
-  const { title, Icon } = VIEWS[view.kind];
+  const { titleKey, Icon } = VIEWS[view.kind];
+  const title = t(titleKey);
   const devices = nodes?.filter((node) => node.kind !== "source");
   const selected = devices?.find((node) => node.name === view.node);
   const missing = !!devices && !!view.node && !selected;
@@ -99,15 +103,15 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
       const shown: StorageView = { mode: view.mode, node: view.node, selected: view.slice };
       return (
         <>
-          <ViewLede>Storage, read and write pressure{view.node ? ` on ${view.node}` : ""}. Your account sees only the nodes and folders it may open. Sizes use units such as <Abbreviation term="GiB" /> and <Abbreviation term="TiB" />.</ViewLede>
-          <Suspense fallback={<p className="storage-message" role="status">Loading storage data…</p>}>
+          <ViewLede>{t("view.storageLedeBefore", { onNode: view.node ? t("view.storageLedeOnNode", { node: view.node }) : "" })}<Abbreviation term="GiB" />{t("view.storageLedeAnd")}<Abbreviation term="TiB" />.</ViewLede>
+          <Suspense fallback={<p className="storage-message" role="status">{t("view.loadingStorage")}</p>}>
             <StorageSunburst view={shown} openFolder={onOpenFolder}
               update={(patch) => onPatch({ ...view, ...(patch.mode ? { mode: patch.mode } : {}), ...("selected" in patch ? { slice: patch.selected ?? null } : {}) })} />
           </Suspense>
           {view.node
-            ? <NodeStatusCards node={view.node} sections={["scans"]} label="Size scans" />
+            ? <NodeStatusCards node={view.node} sections={["scans"]} label={t("view.sizeScans")} />
             : devices?.map((device) => (
-              <section key={device.name} className="storage-node-health" aria-label={`Health of ${device.name}`}>
+              <section key={device.name} className="storage-node-health" aria-label={t("view.healthOf", { node: device.name })}>
                 <h3>{device.name}</h3>
                 <NodeHealth node={device.name} />
               </section>
@@ -115,10 +119,10 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
         </>
       );
     }
-    if (error) return <Message kind="error">The node list is unavailable.</Message>;
-    if (devices && devices.length === 0 && view.kind !== "jobs") return <Message>Your account may not open any node, so there is nothing to show.</Message>;
-    if (missing) return <Message>This node is unavailable to your account.</Message>;
-    if (waitingForNode) return <Message>Loading node…</Message>;
+    if (error) return <Message kind="error">{t("app.nodeListUnavailable")}</Message>;
+    if (devices && devices.length === 0 && view.kind !== "jobs") return <Message>{t("view.noNodesAccess")}</Message>;
+    if (missing) return <Message>{t("view.nodeUnavailable")}</Message>;
+    if (waitingForNode) return <Message>{t("view.loadingNode")}</Message>;
     const route = routeOfView(view);
     const navigate = (next: typeof route) => onPatch(viewAfterRoute(view, next));
     if (view.kind === "jobs") return <JobsViewPanel explicitSnapshot={jobsSnapshot} route={route} navigate={navigate} />;
@@ -130,7 +134,7 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
       ref={section}
       data-fp={leaf.id}
       data-view={view.kind}
-      data-document-title={tab === "disk" ? diskTabLabel(view.node) : title}
+      data-document-title={tab === "disk" ? (view.node ? t("view.liveDisks") : t("view.diskPressure")) : title}
       tabIndex={-1}
       aria-labelledby={`${leaf.id}-title`}
       className={"fp view-panel" + (active ? " active" : "")}
@@ -149,34 +153,34 @@ export function ViewPanel({ leaf, active, focusKey, onFocus, onPatch, onOpenFold
     >
       <header className="fp-bar view-bar">
         <div className="fp-row">
-          <Tip label="Drag to move this panel, or use Alt+Shift+Arrow keys" shortcut="Alt+Shift+Arrows">
+          <Tip label={t("view.dragMoveTip")} shortcut="Alt+Shift+Arrows">
             <div
               className="fp-grip"
               role="button"
               tabIndex={0}
-              aria-label="Move panel: drag, or press Alt+Shift with an arrow key"
+              aria-label={t("view.dragMoveAria")}
               aria-keyshortcuts="Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Alt+Shift+ArrowUp Alt+Shift+ArrowDown"
               {...dragProps}
             ><GripVertical aria-hidden="true" /></div>
           </Tip>
           <Icon className="view-icon" size={18} aria-hidden="true" />
           <h2 id={`${leaf.id}-title`} className="view-title" tabIndex={-1} ref={heading}>{title}</h2>
-          <label className="view-node"><span className="view-node-text">Node</span>
-            <select aria-label="Node" value={view.node ?? ""} onChange={(e) => onPatch(view.kind === "storage" ? { ...view, node: e.target.value || null, slice: null, disk: undefined } : { kind: view.kind, node: e.target.value || null } as LeafView)}>
-              <option value="">All nodes</option>
-              {view.node && !selected && <option value={view.node}>{view.node}{devices ? " (unavailable)" : ""}</option>}
-              {devices?.map((node) => <option value={node.name} key={node.name}>{node.name}{node.online ? "" : " (offline)"}</option>)}
+          <label className="view-node"><span className="view-node-text">{t("view.node")}</span>
+            <select aria-label={t("view.node")} value={view.node ?? ""} onChange={(e) => onPatch(view.kind === "storage" ? { ...view, node: e.target.value || null, slice: null, disk: undefined } : { kind: view.kind, node: e.target.value || null } as LeafView)}>
+              <option value="">{t("view.allNodes")}</option>
+              {view.node && !selected && <option value={view.node}>{view.node}{devices ? t("view.unavailableSuffix") : ""}</option>}
+              {devices?.map((node) => <option value={node.name} key={node.name}>{node.name}{node.online ? "" : t("transfer.offlineSuffix")}</option>)}
             </select>
           </label>
           <div className="fp-actions">
-            {onPopOut && <Tip label="Pop out to new window"><button type="button" aria-label="Pop out to new window" onClick={onPopOut}><ExternalLink /></button></Tip>}
-            <PanelCloseButton label={`Close the ${title.toLowerCase()} view`} onClose={onClose} />
+            {onPopOut && <Tip label={t("view.popOut")}><button type="button" aria-label={t("view.popOut")} onClick={onPopOut}><ExternalLink /></button></Tip>}
+            <PanelCloseButton label={t("view.closeView", { title: title.toLowerCase() })} onClose={onClose} />
           </div>
         </div>
       </header>
       {view.kind === "storage" && (
-        <SegmentedControl kind="tabs" className="view-tabs" tabIds={tabIds} label="Storage sections"
-          options={storageTabs(view.node)} value={tab} onChange={pickTab} />
+        <SegmentedControl kind="tabs" className="view-tabs" tabIds={tabIds} label={t("view.storageSections")}
+          options={storageTabs(view.node, t)} value={tab} onChange={pickTab} />
       )}
       <div className="view-body status-page" id={view.kind === "storage" ? tabIds(tab).panel : undefined} role={view.kind === "storage" ? "tabpanel" : undefined} aria-labelledby={view.kind === "storage" ? tabIds(tab).tab : undefined} tabIndex={0}>
         <div className="status-wrap">{body()}</div>

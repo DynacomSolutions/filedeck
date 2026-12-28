@@ -13,31 +13,33 @@ import { Dropdown } from "./Dropdown";
 import { PrDiffSection } from "./PrDiff";
 import { NodeHealth } from "./NodeHealth";
 import { ViewLede } from "./TechnicalGlossary";
+import { formatNumber, t as translate, useI18n, type MessageKey } from "./i18n";
 
 type PropsTab = "details" | "git" | "permissions" | "health";
-const PROP_TABS: { id: PropsTab; label: string }[] = [
-  { id: "details", label: "Details" },
-  { id: "git", label: "Git" },
-  { id: "permissions", label: "Permissions" },
-  { id: "health", label: "Health" },
+const PROP_TABS: { id: PropsTab; labelKey: MessageKey }[] = [
+  { id: "details", labelKey: "props.tab.details" },
+  { id: "git", labelKey: "props.tab.git" },
+  { id: "permissions", labelKey: "props.tab.permissions" },
+  { id: "health", labelKey: "props.tab.health" },
 ];
 
-const TYPE: Record<Entry["type"], string> = { file: "File", dir: "Folder", symlink: "Symbolic link", other: "Special file" };
-const GRID: [string, number, number, number][] = [
-  ["Owner", 0o400, 0o200, 0o100],
-  ["Group", 0o40, 0o20, 0o10],
-  ["Others", 0o4, 0o2, 0o1],
+const TYPE_KEY: Record<Entry["type"], MessageKey> = { file: "props.type.file", dir: "props.type.dir", symlink: "props.type.symlink", other: "props.type.other" };
+const GRID: [MessageKey, number, number, number][] = [
+  ["props.perm.owner", 0o400, 0o200, 0o100],
+  ["props.perm.group", 0o40, 0o20, 0o10],
+  ["props.perm.others", 0o4, 0o2, 0o1],
 ];
-const SPECIAL: [string, number, string][] = [
-  ["setuid", 0o4000, "Run the file with its owner's rights instead of the user's (a program bit; it does not change the owner)"],
-  ["setgid", 0o2000, "Run the file with its group's rights; on a folder, new files inherit the folder's group (it does not change the group)"],
-  ["sticky", 0o1000, "On a shared folder, only a file's owner can delete or rename it"],
+const SPECIAL: [string, number, MessageKey][] = [
+  ["setuid", 0o4000, "props.perm.setuidTip"],
+  ["setgid", 0o2000, "props.perm.setgidTip"],
+  ["sticky", 0o1000, "props.perm.stickyTip"],
 ];
 /** The stored total of `path` from a cached `du` answer (null = nothing stored), as one line for the details list. */
 export function storedSizeText(entries: Awaited<ReturnType<typeof api.duCached>>, path: string): string | null {
   const e = entries?.find((x) => x.path === path);
   if (!e) return null;
-  return `${fmtSize(e.diskBytes)} on disk · ${e.files.toLocaleString()} file(s), ${e.dirs.toLocaleString()} folder(s)` + (fmtDate(e.scannedAt) ? ` · measured ${fmtDate(e.scannedAt)}` : "");
+  const scanned = fmtDate(e.scannedAt);
+  return translate("props.storedSize", { disk: fmtSize(e.diskBytes), files: formatNumber(e.files), dirs: formatNumber(e.dirs) }) + (scanned ? translate("props.measured", { date: scanned }) : "");
 }
 const octal = (m: number) => (m & 0o7777).toString(8).padStart(4, "0");
 const live = (j: JobView) => j.state === "queued" || j.state === "running";
@@ -68,7 +70,7 @@ function useJob(node: string) {
                 const k = classify(e);
                 if (k === "gone") return fail(GONE_TEXT);
                 const t = Date.now();
-                if (k === "other") return fail("lost track of the job");
+                if (k === "other") return fail(translate("props.lostTrackJob"));
                 if (fails > 0 && gaveUp(since, t)) return fail(UNREACHABLE_TEXT);
                 step(j, fails + 1, fails > 0 ? since : t);
               },
@@ -86,6 +88,7 @@ function useJob(node: string) {
  * changes. Folder size jobs belong to the app's jobs list.
  */
 export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTick = 0, onReveal, onDiffHead, onOpenWorktree, worktreeHref, selectedTab = "details", onTabChange }: { node: string; path: string; entry?: Entry; onChanged: () => void; onStatus: ReportMessage; gitTick?: number; onReveal?: (p: string) => void; onDiffHead?: (p: string) => void; onOpenWorktree?: (path: string) => void; worktreeHref?: (path: string) => string; selectedTab?: PropsTab; onTabChange: (tab: PropsTab) => void }) {
+  const { t, formatNumber: fmtNum } = useI18n();
   const [p, setP] = useState<Props | null>(null);
   const [basic, setBasic] = useState<Entry | null>(entry ?? null);
   const [err, setErr] = useState("");
@@ -170,10 +173,10 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
       let res: PermsResult;
       if ("id" in r) {
         const done = await permJob.watch(r);
-        if (done.state !== "done") throw new Error(done.error ?? `job ${done.state}`);
+        if (done.state !== "done") throw new Error(done.error ?? t("props.jobState", { state: done.state }));
         res = done.result as unknown as PermsResult;
       } else res = r;
-      onStatus(`Permissions changed on ${res.changed} item(s)${res.errors ? `, ${res.errors} could not be changed` : ""}`);
+      onStatus(res.errors ? t("props.permsChangedErrors", { changed: res.changed, errors: res.errors }) : t("props.permsChanged", { changed: res.changed }));
       onChanged();
       await load();
     } catch (e) {
@@ -192,7 +195,7 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
     if (oct === null) return;
     const v = oct;
     if (!octOk(v)) {
-      setPermErr("Enter a three or four digit octal mode, using digits 0 to 7.");
+      setPermErr(t("props.invalidOctal"));
       return;
     }
     const m = parseInt(v, 8);
@@ -222,24 +225,24 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
       else { setGroup(origGroup); setGroupDraft(false); }
     }
   };
-  const slot = (f: NonNullable<typeof busy>) => <span className="perm-spin" aria-hidden={busy !== f}>{busy === f && <Ic.Loader className="cmp-spin" role="status" aria-label="Applying" />}</span>;
+  const slot = (f: NonNullable<typeof busy>) => <span className="perm-spin" aria-hidden={busy !== f}>{busy === f && <Ic.Loader className="cmp-spin" role="status" aria-label={t("props.applying")} />}</span>;
 
   const type = p?.type ?? basic?.type;
   const rows: [string, React.ReactNode][] = [];
   const nm = p?.name ?? basic?.name;
-  if (nm !== undefined) rows.push(["Name", nm || "/"]);
-  rows.push(["Location", `${node}:${p?.path ?? basic?.path ?? path}`]);
-  if (type) rows.push(["Type", TYPE[type] + ((p?.linkDir ?? basic?.linkDir) ? " (to a folder)" : "")]);
-  if (p?.linkTarget !== undefined) rows.push(["Link target", p.linkTarget || "(unreadable)"]);
+  if (nm !== undefined) rows.push([t("props.field.name"), nm || "/"]);
+  rows.push([t("props.field.location"), `${node}:${p?.path ?? basic?.path ?? path}`]);
+  if (type) rows.push([t("props.field.type"), t(TYPE_KEY[type]) + ((p?.linkDir ?? basic?.linkDir) ? t("props.type.toFolder") : "")]);
+  if (p?.linkTarget !== undefined) rows.push([t("props.field.linkTarget"), p.linkTarget || t("props.unreadable")]);
   const sz = p?.size ?? basic?.size;
-  if (type && type !== "dir" && sz !== undefined) rows.push(["Size", `${fmtSize(sz)} (${sz.toLocaleString()} bytes)` + (p && p.type === "file" ? ` · ${fmtSize(p.diskBytes)} on disk` : "")]);
+  if (type && type !== "dir" && sz !== undefined) rows.push([t("props.field.size"), t("props.sizeDetail", { size: fmtSize(sz), bytes: fmtNum(sz) }) + (p && p.type === "file" ? t("props.onDisk", { disk: fmtSize(p.diskBytes) }) : "")]);
   const mt = p?.mtime ?? basic?.mtime;
-  if (fmtDate(mt)) rows.push(["Modified", fmtDate(mt)]);
+  if (fmtDate(mt)) rows.push([t("props.field.modified"), fmtDate(mt)]);
   if (p) {
-    rows.push(["Accessed", fmtDate(p.atime)], ["Changed", fmtDate(p.ctime)]);
-    if (p.volume) rows.push(["Volume", `${p.volume.mountpoint} · ${p.volume.fstype}${p.volume.network ? ` (${p.volume.netKind ?? "network"})` : ""} · ${fmtSize(p.volume.free)} free of ${fmtSize(p.volume.total)}`]);
-    rows.push(["Inode", `${p.ino} · ${p.nlink} link${p.nlink === 1 ? "" : "s"}`]);
-  } else if (basic) rows.push(["Mode", `${fmtMode(basic.mode, basic.type)}  ${octal(basic.mode)}`]);
+    rows.push([t("props.field.accessed"), fmtDate(p.atime)], [t("props.field.changed"), fmtDate(p.ctime)]);
+    if (p.volume) rows.push([t("props.field.volume"), `${p.volume.mountpoint} · ${p.volume.fstype}${p.volume.network ? ` (${p.volume.netKind ?? t("props.network")})` : ""} · ${t("props.volumeFree", { free: fmtSize(p.volume.free), total: fmtSize(p.volume.total) })}`]);
+    rows.push([t("props.field.inode"), `${p.ino} · ${t(p.nlink === 1 ? "props.linkOne" : "props.linkMany", { count: p.nlink })}`]);
+  } else if (basic) rows.push([t("props.field.mode"), `${fmtMode(basic.mode, basic.type)}  ${octal(basic.mode)}`]);
 
   const sj = sizeJob.job;
   const size = sizeJob.starting ? undefined : sizeResult(sj);
@@ -253,12 +256,12 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
       : selectedTab === "health" && nodeRoot
         ? "health"
         : "details";
-  const tabs = PROP_TABS.filter(({ id }) => id === "details" || (id === "git" && gitAvailable === true) || (id === "permissions" && permissionsAvailable === true) || (id === "health" && nodeRoot));
+  const tabs = PROP_TABS.filter(({ id }) => id === "details" || (id === "git" && gitAvailable === true) || (id === "permissions" && permissionsAvailable === true) || (id === "health" && nodeRoot)).map(({ id, labelKey }) => ({ id, label: t(labelKey) }));
   return (
     <div className="pp" aria-busy={!p && !basic && !err}>
       {err && <Message kind="error">{err}</Message>}
       {!p && !basic && !err && <SkeletonLines lines={7} />}
-      <SegmentedControl kind="tabs" tabIds={tabIds} label="Properties sections"
+      <SegmentedControl kind="tabs" tabIds={tabIds} label={t("props.sectionsAria")}
         options={tabs} value={activeTab} onChange={onTabChange} />
       <section id={tabIds("details").panel} className="props-tabpanel" role="tabpanel" aria-labelledby={tabIds("details").tab} tabIndex={0} hidden={activeTab !== "details"}>
       <dl className="props">
@@ -270,34 +273,34 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
         ))}
         {isDir && stored && !size && (
           <div>
-            <dt>Stored size</dt>
+            <dt>{t("props.field.storedSize")}</dt>
             <dd data-testid="stored-size">{stored}</dd>
           </div>
         )}
         {isDir && (
           <div>
-            <dt>Size</dt>
+            <dt>{t("props.field.size")}</dt>
             <dd>
               {size ? (
                 <span data-testid="folder-size">
-                  {fmtSize(size.bytes)} ({size.bytes.toLocaleString()} bytes) · {fmtSize(size.diskBytes)} on disk · {size.files.toLocaleString()} file(s), {size.dirs.toLocaleString()} folder(s)
-                  {size.symlinks > 0 && `, ${size.symlinks.toLocaleString()} link(s)`}
-                  {size.truncated && " · stopped at the entry limit, so this is a lower bound"}
-                  {size.mountsSkipped > 0 && ` · ${size.mountsSkipped} other filesystem(s) not counted`}
-                  {size.errors > 0 && ` · ${size.errors} unreadable`}
-                  {" "}<button type="button" onClick={() => void calc(true)}><Ic.RotateCw /> Rescan</button>
+                  {t("props.folderSizeDetail", { size: fmtSize(size.bytes), bytes: fmtNum(size.bytes), disk: fmtSize(size.diskBytes), files: fmtNum(size.files), dirs: fmtNum(size.dirs) })}
+                  {size.symlinks > 0 && t("props.folderLinks", { count: fmtNum(size.symlinks) })}
+                  {size.truncated && t("props.folderTruncated")}
+                  {size.mountsSkipped > 0 && t("props.folderMountsSkipped", { count: size.mountsSkipped })}
+                  {size.errors > 0 && t("props.folderErrors", { count: size.errors })}
+                  {" "}<button type="button" onClick={() => void calc(true)}><Ic.RotateCw /> {t("props.rescan")}</button>
                 </span>
               ) : sizeJob.starting || (sj && live(sj)) ? (
                 <span>
-                  {sj && live(sj) ? `Calculating… ${sj.progress.entries.toLocaleString()} entries, ${fmtSize(sj.progress.bytes)} ` : "Starting… "}
+                  {sj && live(sj) ? t("props.calculating", { entries: fmtNum(sj.progress.entries), size: fmtSize(sj.progress.bytes) }) : t("props.starting")}
                   {sj && live(sj) && sj.cancelable !== false && (
-                    <button type="button" onClick={() => void sizeJob.cancel()?.catch((e: Error) => setSizeError(e.message))}><Ic.X /> Cancel</button>
+                    <button type="button" onClick={() => void sizeJob.cancel()?.catch((e: Error) => setSizeError(e.message))}><Ic.X /> {t("common.cancel")}</button>
                   )}
                 </span>
               ) : (
-                <button type="button" onClick={() => void calc()}><Ic.Calculator /> {sj?.state === "canceled" ? "Calculate again" : "Calculate size"}</button>
+                <button type="button" onClick={() => void calc()}><Ic.Calculator /> {sj?.state === "canceled" ? t("props.calculateAgain") : t("props.calculateSize")}</button>
               )}
-              {(sizeError || sj?.state === "failed") && <span role="alert"> {sizeError || sj?.error || "Size calculation failed"}</span>}
+              {(sizeError || sj?.state === "failed") && <span role="alert"> {sizeError || sj?.error || t("props.sizeFailed")}</span>}
             </dd>
           </div>
         )}
@@ -312,7 +315,7 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
       {nodeRoot && (
         <section id={tabIds("health").panel} className="props-tabpanel" role="tabpanel" aria-labelledby={tabIds("health").tab} tabIndex={0} hidden={activeTab !== "health"}>
           {activeTab === "health" && <>
-            <ViewLede>Check size scans, the watcher and the event journal on this node.</ViewLede>
+            <ViewLede>{t("props.healthLede")}</ViewLede>
             <NodeHealth node={node} />
           </>}
         </section>
@@ -320,29 +323,33 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
       {p && p.type !== "other" && (
         <section id={tabIds("permissions").panel} className="props-tabpanel" role="tabpanel" aria-labelledby={tabIds("permissions").tab} tabIndex={0} hidden={activeTab !== "permissions"}>
         <fieldset className="perm" aria-busy={busy !== null}>
-          <legend>Permissions</legend>
+          <legend>{t("props.tab.permissions")}</legend>
           <table className="perm-grid">
             <thead>
-              <tr><th><span className="visually-hidden">Class</span></th><th>Read</th><th>Write</th><th>Execute</th></tr>
+              <tr><th><span className="visually-hidden">{t("props.perm.classSr")}</span></th><th>{t("props.perm.read")}</th><th>{t("props.perm.write")}</th><th>{t("props.perm.execute")}</th></tr>
             </thead>
             <tbody>
-              {GRID.map(([who, ...bits]) => (
-                <tr key={who}>
+              {GRID.map(([whoKey, ...bits]) => {
+                const who = t(whoKey);
+                const actions = [t("props.perm.read"), t("props.perm.write"), t("props.perm.execute")];
+                return (
+                <tr key={whoKey}>
                   <th scope="row">{who}</th>
                   {bits.map((b, i) => (
                     <td key={b}>
-                      <input type="checkbox" aria-label={`${who} ${["read", "write", "execute"][i]}`} disabled={p.type === "symlink" || busy !== null} checked={(mode & b) !== 0} onChange={(e) => (setOct(null), setMode((m) => (e.target.checked ? m | b : m & ~b)))} />
+                      <input type="checkbox" aria-label={`${who} ${actions[i]}`} disabled={p.type === "symlink" || busy !== null} checked={(mode & b) !== 0} onChange={(e) => (setOct(null), setMode((m) => (e.target.checked ? m | b : m & ~b)))} />
                     </td>
                   ))}
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
           <div className="perm-row">
             <label className="perm-oct">
-              Octal
+              {t("props.octal")}
               <input
-                aria-label="Octal mode"
+                aria-label={t("props.octalAria")}
                 inputMode="numeric"
                 autoComplete="off"
                 spellCheck={false}
@@ -372,19 +379,19 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
                   }
                 }}
                 onBlur={() => {
-                  if (oct !== null && !octOk(oct)) setPermErr("Enter a three or four digit octal mode, using digits 0 to 7.");
+                  if (oct !== null && !octOk(oct)) setPermErr(t("props.invalidOctal"));
                 }}
               />
             </label>
             <span className="muted">{fmtMode(mode, p.type)}</span>
             {slot("mode")}
-            <button type="button" aria-label="Apply mode" disabled={!modeChanged || busy !== null || (oct !== null && !octOk(oct))} onClick={() => (setOct(null), void apply("mode", { mode }))}><Ic.ShieldCheck /> Apply</button>
+            <button type="button" aria-label={t("props.applyModeAria")} disabled={!modeChanged || busy !== null || (oct !== null && !octOk(oct))} onClick={() => (setOct(null), void apply("mode", { mode }))}><Ic.ShieldCheck /> {t("props.apply")}</button>
           </div>
           <details className="perm-special">
-            <summary>Special bits</summary>
+            <summary>{t("props.specialBits")}</summary>
             <div className="perm-row">
-              {SPECIAL.map(([l, b, tip]) => (
-                <Tip key={l} label={tip}>
+              {SPECIAL.map(([l, b, tipKey]) => (
+                <Tip key={l} label={t(tipKey)}>
                   <label className="chk">
                     <input type="checkbox" disabled={p.type === "symlink" || busy !== null} checked={(mode & b) !== 0} onChange={(e) => (setOct(null), setMode((m) => (e.target.checked ? m | b : m & ~b)))} /> {l}
                   </label>
@@ -394,37 +401,37 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
           </details>
           <div className="perm-row">
             <div className="perm-name">
-              <label htmlFor={`${tabBase}-owner`}>Owner</label>
+              <label htmlFor={`${tabBase}-owner`}>{t("props.perm.owner")}</label>
               <span className="perm-field">
                 <input id={`${tabBase}-owner`} aria-describedby={permErr ? `${tabBase}-perm-err` : undefined} readOnly={busy !== null} value={owner} onChange={(e) => (setOwner(e.target.value), setOwnerDraft(true))} onKeyDown={nameKeys("owner")} />
                 {slot("owner")}
               </span>
-              <button type="button" aria-label="Apply owner" disabled={!ownerDraft || !owner.trim() || busy !== null} onClick={() => (setOwnerDraft(false), commitName("owner"))}>Apply</button>
+              <button type="button" aria-label={t("props.applyOwnerAria")} disabled={!ownerDraft || !owner.trim() || busy !== null} onClick={() => (setOwnerDraft(false), commitName("owner"))}>{t("props.apply")}</button>
             </div>
             <div className="perm-name">
-              <label htmlFor={`${tabBase}-group`}>Group</label>
+              <label htmlFor={`${tabBase}-group`}>{t("props.perm.group")}</label>
               <span className="perm-field">
                 <input id={`${tabBase}-group`} aria-describedby={permErr ? `${tabBase}-perm-err` : undefined} readOnly={busy !== null} value={group} onChange={(e) => (setGroup(e.target.value), setGroupDraft(true))} onKeyDown={nameKeys("group")} />
                 {slot("group")}
               </span>
-              <button type="button" aria-label="Apply group" disabled={!groupDraft || !group.trim() || busy !== null} onClick={() => (setGroupDraft(false), commitName("group"))}>Apply</button>
+              <button type="button" aria-label={t("props.applyGroupAria")} disabled={!groupDraft || !group.trim() || busy !== null} onClick={() => (setGroupDraft(false), commitName("group"))}>{t("props.apply")}</button>
             </div>
           </div>
-          <Message>Owner and group changes apply when you press Enter or choose Apply. Names come from the host; a number is taken as an id.</Message>
+          <Message>{t("props.ownerGroupHelp")}</Message>
           {isDir && (
             <div className="perm-row">
-              <Dropdown label="Apply to" value={scope} onChange={(v) => setScope(v as typeof scope)} options={[
-                { value: "all", label: "Files and folders" },
-                { value: "files", label: "Files only" },
-                { value: "dirs", label: "Folders only" },
+              <Dropdown label={t("props.applyTo")} value={scope} onChange={(v) => setScope(v as typeof scope)} options={[
+                { value: "all", label: t("props.scope.all") },
+                { value: "files", label: t("props.scope.files") },
+                { value: "dirs", label: t("props.scope.dirs") },
               ]} />
-              <Tip label="Set the mode, owner and group shown above on the selected files or folders inside this folder">
+              <Tip label={t("props.applyToContentsTip")}>
                 <button type="button" disabled={busy !== null} onClick={() => {
-                  const target = scope === "files" ? "files only" : scope === "dirs" ? "folders only" : "files and folders";
-                  if (window.confirm(`Apply mode ${octal(mode)}, owner ${owner.trim() || origOwner}, and group ${group.trim() || origGroup} to ${target} inside ${path}? This changes permissions on every matching item.`)) {
+                  const target = scope === "files" ? t("props.scopeLower.files") : scope === "dirs" ? t("props.scopeLower.dirs") : t("props.scopeLower.all");
+                  if (window.confirm(t("props.applyToContentsConfirm", { mode: octal(mode), owner: owner.trim() || origOwner, group: group.trim() || origGroup, target, path }))) {
                     void apply("tree", { mode, owner: owner.trim() || origOwner, group: group.trim() || origGroup }, true);
                   }
-                }}><Ic.FolderTree /> Apply to contents</button>
+                }}><Ic.FolderTree /> {t("props.applyToContents")}</button>
               </Tip>
               {slot("tree")}
             </div>
@@ -432,7 +439,7 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
           {permErr && <Message kind="error" id={`${tabBase}-perm-err`}>{permErr}</Message>}
           {permJob.job && live(permJob.job) && (
             <div className="muted">
-              Applying... {permJob.job.progress.entries.toLocaleString()} entries <button type="button" onClick={permJob.cancel}><Ic.X /> Cancel</button>
+              {t("props.applyingEntries", { entries: fmtNum(permJob.job.progress.entries) })}<button type="button" onClick={permJob.cancel}><Ic.X /> {t("common.cancel")}</button>
             </div>
           )}
         </fieldset>
@@ -444,15 +451,16 @@ export function PropertiesPanel({ node, path, entry, onChanged, onStatus, gitTic
 
 /** Several items selected: counts and the total size of the files among them. */
 export function PropertiesMulti({ entries }: { entries: Entry[] }) {
+  const { t, formatNumber: fmtNum } = useI18n();
   const dirs = entries.filter((e) => e.type === "dir" || e.linkDir).length;
   const files = entries.filter((e) => e.type === "file").length;
   const bytes = entries.reduce((n, e) => (e.type === "file" ? n + e.size : n), 0);
   return (
     <div className="pp">
       <dl className="props">
-        <div><dt>Selected</dt><dd>{entries.length.toLocaleString()} items</dd></div>
-        <div><dt>Files</dt><dd>{files.toLocaleString()} · {fmtSize(bytes)} ({bytes.toLocaleString()} bytes)</dd></div>
-        <div><dt>Folders</dt><dd>{dirs.toLocaleString()} <span className="muted">(select one folder to calculate its size)</span></dd></div>
+        <div><dt>{t("props.multi.selected")}</dt><dd>{t("props.multi.items", { count: fmtNum(entries.length) })}</dd></div>
+        <div><dt>{t("props.multi.files")}</dt><dd>{fmtNum(files)} · {t("props.sizeDetail", { size: fmtSize(bytes), bytes: fmtNum(bytes) })}</dd></div>
+        <div><dt>{t("props.multi.folders")}</dt><dd>{fmtNum(dirs)} <span className="muted">{t("props.multi.selectOneHint")}</span></dd></div>
       </dl>
     </div>
   );

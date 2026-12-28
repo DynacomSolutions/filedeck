@@ -3,13 +3,16 @@ import { SegmentedControl } from "./SegmentedControl";
 import useSWR from "swr";
 import { ArrowLeft, FolderOpen, HardDrive } from "lucide-react";
 import { BACKGROUND_HEADER, fmtDate, fmtSize } from "./api";
+import { t as translate, useI18n, type MessageKey } from "./i18n";
 import { RADIUS, ringMaximums, nearestRemaining, ringScale, scanningLabel, scanningWord, sliceHasPartialIO, sliceLabel, slicePaint, slicePath, sliceValue, storageModes, storageRefreshMs, storageRings, storageSlices, type Paint, type Slice, type StorageMode, type StorageView } from "./storageSunburst";
 import type { Mode } from "./storagePalette";
 import type { GroupsResult, IOPressure, Statistics } from "../../server/src/group-types";
 import "./storageSunburst.css";
 
-const labels = { size: "Storage size", read: "Read pressure", write: "Write pressure" } as const;
-const shortLabels = { size: "Size", read: "Read", write: "Write" } as const;
+const labelKeys: Record<StorageMode, MessageKey> = { size: "sun.modeSize", read: "sun.modeRead", write: "sun.modeWrite" };
+const shortLabelKeys: Record<StorageMode, MessageKey> = { size: "sun.shortSize", read: "sun.shortRead", write: "sun.shortWrite" };
+const ringLabelKeys: Record<Slice["level"], MessageKey> = { node: "sun.ringNode", drive: "sun.ringDrive", group: "sun.ringGroup" };
+const statLabelKeys = { min: "sun.statMin", mean: "sun.statMean", max: "sun.statMax", resting: "sun.statResting" } as const;
 
 /** the app's theme (the root's data-theme, set by the theme menu): the chart re-colours when it changes */
 function useTheme(): Mode {
@@ -29,38 +32,38 @@ function format(n: number, mode: StorageMode) {
   return n < 1024 ? `${Number(n.toFixed(1))} B/s` : `${fmtSize(n)}/s`;
 }
 
-function dataState(slice: Slice, mode: StorageMode): string[] {
+function dataState(slice: Slice, mode: StorageMode, t: typeof translate): string[] {
   const flags = [];
-  if (sliceHasPartialIO(slice, mode)) flags.push("Partial IO samples");
-  if (slice.group?.unattributed) flags.push("Unattributed");
-  if (slice.group?.restricted || slice.drive?.restricted) flags.push("You do not have access to this");
+  if (sliceHasPartialIO(slice, mode)) flags.push(t("sun.partialIo"));
+  if (slice.group?.unattributed) flags.push(t("sun.unattributed"));
+  if (slice.group?.restricted || slice.drive?.restricted) flags.push(t("st.noAccessTooltip"));
   const scanning = scanningLabel(slice.group, fmtSize);
   if (scanning) flags.push(scanning);
-  else if (slice.group?.notStored) flags.push(slice.bytes ? "Some sizes not stored" : "Size not stored");
-  if (slice.group?.stale) flags.push("Stale size");
-  if (slice.group?.hardLinks === "heavy") flags.push("Many hard links");
-  if (slice.group?.errors) flags.push(`${slice.group.errors} scan errors`);
+  else if (slice.group?.notStored) flags.push(slice.bytes ? t("sun.someNotStored") : t("sun.sizeNotStored"));
+  if (slice.group?.stale) flags.push(t("sun.staleSize"));
+  if (slice.group?.hardLinks === "heavy") flags.push(t("sun.manyHardLinks"));
+  if (slice.group?.errors) flags.push(t("sun.scanErrors", { count: slice.group.errors }));
   return flags;
 }
 
-function ioMessage(io: GroupsResult["io"]) {
-  if (io.status === "disabled") return "IO pressure is off.";
-  if (io.status === "unavailable") return "IO pressure is unavailable.";
-  if (io.stale) return "Showing the last IO samples. The latest query failed.";
+function ioMessage(io: GroupsResult["io"], t: typeof translate) {
+  if (io.status === "disabled") return t("sun.ioDisabled");
+  if (io.status === "unavailable") return t("sun.ioUnavailable");
+  if (io.stale) return t("sun.ioStale");
   return null;
 }
 
 async function fetchStorage(url: string): Promise<GroupsResult | null> {
   const response = await fetch(url, { headers: BACKGROUND_HEADER });
-  if (response.status === 403) throw new Error("Your account may not read storage totals on this hub.");
+  if (response.status === 403) throw new Error(translate("sun.errForbidden"));
   const json = response.headers.get("content-type")?.includes("application/json");
   if (response.status === 404 || (response.ok && !json)) return null;
   if (!response.ok) {
-    throw new Error("This hub could not provide grouped storage data.");
+    throw new Error(translate("sun.errHub"));
   }
   const value = await response.json() as GroupsResult;
   if (!Array.isArray(value.nodes) || !Array.isArray(value.unavailable) || !value.io) {
-    throw new Error("This hub could not provide grouped storage data.");
+    throw new Error(translate("sun.errHub"));
   }
   return value;
 }
@@ -107,25 +110,26 @@ function moveStorageFocus(event: KeyboardEvent<SVGPathElement | HTMLButtonElemen
 }
 
 function StorageTable({ slices, total, mode }: { slices: Slice[]; total: number; mode: StorageMode }) {
+  const { t } = useI18n();
   return <table className="storage-data-table">
-    <caption>Grouped storage data</caption>
+    <caption>{t("sun.tableCaption")}</caption>
     <thead>
       <tr>
-        <th scope="col">Name</th>
-        <th scope="col">Size</th>
-        <th scope="col">Share</th>
-        {mode !== "size" && <th scope="col">{labels[mode]}</th>}
+        <th scope="col">{t("acc.colName")}</th>
+        <th scope="col">{t("disk.size")}</th>
+        <th scope="col">{t("sun.colShare")}</th>
+        {mode !== "size" && <th scope="col">{t(labelKeys[mode])}</th>}
       </tr>
     </thead>
     <tbody>
       {slices.map((slice) => {
-        const flags = dataState(slice, mode);
+        const flags = dataState(slice, mode, t);
         const value = sliceValue(slice, mode);
         return <tr key={slice.id}>
           <th scope="row">{slice.description}{flags.length > 0 && <small>{flags.join(" · ")}</small>}</th>
           <td>{fmtSize(slice.bytes)}</td>
           <td>{percent(slice.bytes / total)}</td>
-          {mode !== "size" && <td>{value === null ? "Unavailable" : format(value, mode)}</td>}
+          {mode !== "size" && <td>{value === null ? t("disk.unavailable") : format(value, mode)}</td>}
         </tr>;
       })}
     </tbody>
@@ -133,17 +137,18 @@ function StorageTable({ slices, total, mode }: { slices: Slice[]; total: number;
 }
 
 function PressureStats({ pressure }: { pressure: IOPressure }) {
+  const { t } = useI18n();
   const stats: { name: string; values: Statistics | null; format: (value: number) => string }[] = [
-    { name: "Read", values: pressure.read, format: (v) => format(v, "read") },
-    { name: "Write", values: pressure.write, format: (v) => format(v, "write") },
-    { name: "Utilisation", values: pressure.utilisation, format: (v) => `${Number(v.toFixed(1))}%` },
+    { name: t("st.colRead"), values: pressure.read, format: (v) => format(v, "read") },
+    { name: t("st.colWrite"), values: pressure.write, format: (v) => format(v, "write") },
+    { name: t("st.utilisation"), values: pressure.utilisation, format: (v) => `${Number(v.toFixed(1))}%` },
   ];
   return <dl className="storage-io-stats">{stats.map(({ name, values, format }) =>
     <div key={name}>
       <dt>{name}</dt>
       <dd>{values ? <dl>{(["min", "mean", "max", "resting"] as const).map((key) =>
-        <div key={key}><dt>{key}</dt><dd>{format(values[key])}</dd></div>
-      )}</dl> : "Unavailable"}</dd>
+        <div key={key}><dt>{t(statLabelKeys[key])}</dt><dd>{format(values[key])}</dd></div>
+      )}</dl> : t("disk.unavailable")}</dd>
     </div>
   )}</dl>;
 }
@@ -152,40 +157,41 @@ function SliceDetails({ selection, slices, mode, choose, openFolder }: {
   selection: Slice; slices: Slice[]; mode: StorageMode; choose: (id: string) => void;
   openFolder?: (node: string, path: string) => void;
 }) {
+  const { t } = useI18n();
   const heading = useRef<HTMLHeadingElement>(null);
   const jump = (id: string) => {
     choose(id);
     heading.current?.focus();
   };
-  const flags = dataState(selection, mode);
+  const flags = dataState(selection, mode, t);
   const parent = slices.find((s) => s.id === selection.parent);
   const children = slices.filter((slice) => slice.parent === selection.id);
-  return <aside className="storage-detail" aria-label="Selected storage slice">
+  return <aside className="storage-detail" aria-label={t("sun.selectedSliceAria")}>
     <div className="storage-detail-heading">
-      <span className="storage-detail-context">{selection.level === "node" ? "Node" : parent?.description}</span>
+      <span className="storage-detail-context">{selection.level === "node" ? t("disk.node") : parent?.description}</span>
       <h3 tabIndex={-1} ref={heading}>{selection.label}</h3>
-      <p className="storage-detail-bytes">{selection.group?.notStored && !selection.bytes ? (scanningWord(selection.group) ?? "Size not stored") : format(selection.bytes, "size")}</p>
+      <p className="storage-detail-bytes">{selection.group?.notStored && !selection.bytes ? (scanningWord(selection.group) ?? t("sun.sizeNotStored")) : format(selection.bytes, "size")}</p>
     </div>
     {flags.length > 0 && <ul className="storage-flags">
       {flags.map((flag) => <li key={flag}>{flag}</li>)}
     </ul>}
-    {(selection.group?.restricted || selection.drive?.restricted) && <p className="storage-no-access">You do not have access to this. Only its size shows, so the totals stay true.</p>}
-    {selection.group?.paths && openFolder && <ul className="storage-folders" aria-label="Folders of this group">
+    {(selection.group?.restricted || selection.drive?.restricted) && <p className="storage-no-access">{t("sun.noAccessDetail")}</p>}
+    {selection.group?.paths && openFolder && <ul className="storage-folders" aria-label={t("sun.groupFoldersAria")}>
       {selection.group.paths.map((path) => <li key={path}><button type="button" onClick={() => openFolder(selection.node, path)}>
-        <FolderOpen size={14} aria-hidden="true" /><span>Open <code>{path}</code> in a file panel</span>
+        <FolderOpen size={14} aria-hidden="true" /><span>{t("sun.openBefore")}<code>{path}</code>{t("sun.openAfter")}</span>
       </button></li>)}
     </ul>}
-    {selection.group?.scannedAt != null && <p>Oldest scan <time dateTime={new Date(selection.group.scannedAt).toISOString()}>
+    {selection.group?.scannedAt != null && <p>{t("sun.oldestScan")}<time dateTime={new Date(selection.group.scannedAt).toISOString()}>
       {fmtDate(selection.group.scannedAt)}
     </time></p>}
     {selection.drive && !selection.drive.restricted && <div className="storage-drive-detail">
       {selection.drive.devices.some(({ model }) => model) && <p>{selection.drive.devices.map(({ model }) => model).filter(Boolean).join(" + ")}</p>}
-      {selection.drive.mounts.length > 0 && <p>Mounted at {selection.drive.mounts.join(", ")}</p>}
+      {selection.drive.mounts.length > 0 && <p>{t("sun.mountedAt", { mounts: selection.drive.mounts.join(", ") })}</p>}
       <p>{selection.drive.usedBytes !== null && selection.drive.capacityBytes !== null
-        ? `${fmtSize(selection.drive.usedBytes)} used of ${fmtSize(selection.drive.capacityBytes)}`
-        : "Filesystem capacity unavailable"}</p>
+        ? t("sun.usedOfCapacity", { used: fmtSize(selection.drive.usedBytes), capacity: fmtSize(selection.drive.capacityBytes) })
+        : t("sun.capacityUnavailable")}</p>
       {selection.drive.overageBytes > 0 && <p className="storage-warning">
-        Cached totals exceed filesystem usage by {fmtSize(selection.drive.overageBytes)}.
+        {t("sun.overageWarn", { size: fmtSize(selection.drive.overageBytes) })}
       </p>}
     </div>}
     {selection.io && <PressureStats pressure={selection.io} />}
@@ -193,10 +199,10 @@ function SliceDetails({ selection, slices, mode, choose, openFolder }: {
     {children.length > 0 && <ul className="storage-slice-list">
       {children.map((slice) => {
         const value = sliceValue(slice, mode);
-        const flags = dataState(slice, mode);
+        const flags = dataState(slice, mode, t);
         return <li key={slice.id}><button type="button" onClick={() => jump(slice.id)}>
           <span>{slice.label}{flags.length > 0 && <small>{flags.join(" · ")}</small>}</span>
-          <span>{value === null ? "Unavailable" : slice.group?.notStored && !value && mode === "size" ? (scanningWord(slice.group) ?? "Not stored") : format(value, mode)}</span>
+          <span>{value === null ? t("disk.unavailable") : slice.group?.notStored && !value && mode === "size" ? (scanningWord(slice.group) ?? t("sun.notStored")) : format(value, mode)}</span>
         </button></li>;
       })}
     </ul>}
@@ -209,6 +215,7 @@ export function StorageSunburst({ view, update, openFolder }: {
   /** open a folder of a group in a file panel next to this view */
   openFolder?: (node: string, path: string) => void;
 }) {
+  const { t } = useI18n();
   const { mode, selected, node } = view;
   const theme = useTheme();
   const [showTable, setShowTable] = useState(false);
@@ -228,19 +235,19 @@ export function StorageSunburst({ view, update, openFolder }: {
   const emptyNodes = slices.filter((slice) => slice.level === "node" && !slice.bytes);
   const focus = slices.find((slice) => slice.id === selected) ?? slices.find((s) => s.level === "drive") ?? slices[0];
   const maximums = ringMaximums(marked, mode);
-  const current = data && ioMessage(data.io);
+  const current = data && ioMessage(data.io, t);
 
   const byId = new Map(slices.map((slice) => [slice.id, slice]));
   const shownSlice = (hover ? byId.get(hover) : undefined) ?? (selected ? byId.get(selected) : undefined);
   const S = ringScale;
   const hatchStep = 3.4 * S;
-  const centreLabel = shownSlice ? clipText(shownSlice.label, 22) : "Storage";
+  const centreLabel = shownSlice ? clipText(shownSlice.label, 22) : t("sun.storage");
   const centreValue = format(shownSlice ? shownSlice.bytes : total, "size");
   const centreSub = shownSlice
-    ? shownSlice.level === "node" ? `${percent(total ? shownSlice.bytes / total : 0)} of storage` : `${clipText(shownSlice.node, 10)} · ${percent(total ? shownSlice.bytes / total : 0)}`
-    : "allocated";
+    ? shownSlice.level === "node" ? t("sun.ofStorage", { pct: percent(total ? shownSlice.bytes / total : 0) }) : `${clipText(shownSlice.node, 10)} · ${percent(total ? shownSlice.bytes / total : 0)}`
+    : t("sun.allocated");
   const paintOf = (slice: Slice) => slicePaint(slice, mode, maximums, theme);
-  const accessNote = "You do not have access to this";
+  const accessNote = t("st.noAccessTooltip");
 
   /**
    * Escape in the chart or the legend clears the highlight (hover or keyboard) and the selection, and keeps focus where it is.
@@ -297,33 +304,33 @@ export function StorageSunburst({ view, update, openFolder }: {
 
   return <div className="storage-sunburst">
     <div className="storage-controls">
-      <SegmentedControl kind="radio" className="storage-toggle" label="Colour by" value={mode}
+      <SegmentedControl kind="radio" className="storage-toggle" label={t("sun.colourBy")} value={mode}
         onChange={(choice) => update({ mode: choice })}
         options={storageModes.map((choice) => ({
           id: choice,
-          label: labels[choice],
+          label: t(labelKeys[choice]),
           content: <>
-            <span className="storage-toggle-long" aria-hidden="true">{labels[choice]}</span>
-            <span className="storage-toggle-short" aria-hidden="true">{shortLabels[choice]}</span>
+            <span className="storage-toggle-long" aria-hidden="true">{t(labelKeys[choice])}</span>
+            <span className="storage-toggle-short" aria-hidden="true">{t(shortLabelKeys[choice])}</span>
           </>,
         }))} />
       {marked.length > 0 && <button type="button" className="storage-table-switch" role="switch" aria-checked={showTable} ref={tableSwitch}
         onFocus={(event) => remember(event, "switch")} onBlur={forget} onClick={() => setShowTable(!showTable)}>
         <span aria-hidden="true" />
-        Show as table
+        {t("sun.showAsTable")}
       </button>}
       {mode !== "size" && current && <p className="storage-warning" role="status">{current}</p>}
     </div>
-    {isLoading && <p className="storage-message" role="status">Loading storage data…</p>}
-    {data === null && <p className="storage-message" role="status">This hub does not provide grouped storage data yet.</p>}
+    {isLoading && <p className="storage-message" role="status">{t("sun.loadingData")}</p>}
+    {data === null && <p className="storage-message" role="status">{t("sun.hubNoDataYet")}</p>}
     {error && <p className="storage-message" role="status">{error.message}</p>}
-    {!!data?.unavailable.length && <p className="storage-warning" role="status">Unavailable nodes: {data.unavailable.join(", ")}</p>}
+    {!!data?.unavailable.length && <p className="storage-warning" role="status">{t("sun.unavailableNodes", { nodes: data.unavailable.join(", ") })}</p>}
     {data && <div className="storage-layout">
       <div className="storage-plot" ref={plot} tabIndex={-1}>
         {marked.length > 0 ? showTable ? <StorageTable slices={marked} total={total} mode={mode} /> : <>
           <svg className="storage-wheel" viewBox="-200 -200 400 400" role="group" aria-labelledby={`${id}-title`} aria-describedby={`${id}-desc`}>
-            <title id={`${id}-title`}>Grouped storage sunburst</title>
-            <desc id={`${id}-desc`}>Rings show nodes, drives and groups from inside out. Segment length represents allocated bytes. Node throughput is the sum for drives with samples. Use the arrow keys to move between slices.</desc>
+            <title id={`${id}-title`}>{t("sun.chartTitle")}</title>
+            <desc id={`${id}-desc`}>{t("sun.chartDesc")}</desc>
             <defs>
               {/* the crosshatch of what is not attributed (NodeRing.tsx 37 to 38 and 239 to 240): two sets of thin lines at right angles, turned by 45 degrees */}
               <pattern id={`${id}-hatch`} patternUnits="userSpaceOnUse" width={hatchStep} height={hatchStep} patternTransform="rotate(45)">
@@ -345,8 +352,8 @@ export function StorageSunburst({ view, update, openFolder }: {
               const paint = paintOf(slice);
               const d = slicePath(slice);
               const label = sliceLabel(slice);
-              const flags = dataState(slice, mode);
-              const name = `${slice.description}, ${fmtSize(slice.bytes)}${mode !== "size" ? `, ${value === null ? "pressure unavailable" : format(value, mode)}` : ""}${flags.length ? `, ${flags.join(", ")}` : ""}`;
+              const flags = dataState(slice, mode, t);
+              const name = `${slice.description}, ${fmtSize(slice.bytes)}${mode !== "size" ? `, ${value === null ? t("sun.pressureUnavailable") : format(value, mode)}` : ""}${flags.length ? `, ${flags.join(", ")}` : ""}`;
               const empty = paint.kind === "hatch" || paint.kind === "stripes";
               return <g key={slice.id}>
                 <path d={d} data-slice={slice.id} className={`storage-mark storage-mark-${paint.kind}`} role="button" tabIndex={chartTabStop === slice.id ? 0 : -1}
@@ -379,7 +386,7 @@ export function StorageSunburst({ view, update, openFolder }: {
             </g>
           </svg>
           <div className="storage-legend">
-            <ul className="storage-key" aria-label="Legend" tabIndex={-1}>
+            <ul className="storage-key" aria-label={t("sun.legendAria")} tabIndex={-1}>
               {marked.map((slice) => {
                 const paint = paintOf(slice);
                 const restricted = slice.group?.restricted || slice.drive?.restricted;
@@ -400,23 +407,23 @@ export function StorageSunburst({ view, update, openFolder }: {
             {mode !== "size" && <ul className="storage-ring-scale">
               {(Object.keys(storageRings) as Slice["level"][]).map((ring) => {
                 const max = maximums[ring];
-                return <li key={ring}><span>{ring}</span> {max === null ? "Unavailable" : `${format(0, mode)} to ${format(max, mode)}`}</li>;
+                return <li key={ring}><span>{t(ringLabelKeys[ring])}</span> {max === null ? t("disk.unavailable") : t("sun.ringRange", { min: format(0, mode), max: format(max, mode) })}</li>;
               })}
             </ul>}
             {mode !== "size" && marked.some((slice) => sliceHasPartialIO(slice, mode)) &&
-              <div><i className="storage-swatch-partial" aria-hidden="true" />Partial IO samples</div>}
-            <div><i className="storage-swatch-stale" aria-hidden="true" />Stale or incomplete size</div>
+              <div><i className="storage-swatch-partial" aria-hidden="true" />{t("sun.partialIo")}</div>}
+            <div><i className="storage-swatch-stale" aria-hidden="true" />{t("sun.staleOrIncomplete")}</div>
           </div>
         </> : <div className="storage-empty" role="status">
           <HardDrive size={28} aria-hidden="true" />
-          <h3>{focus ? "No allocated bytes to chart" : data.nodes.length === 0 && !data.unavailable.length ? "No storage you can view" : "No storage data"}</h3>
-          <p>{focus ? "Select a drive or group to check its stored size." : data.nodes.length === 0 && !data.unavailable.length
-            ? "Your account may not open any node with storage data, so there is nothing to show."
-            : "No node reported a filesystem for this view."}</p>
+          <h3>{focus ? t("sun.noAllocatedTitle") : data.nodes.length === 0 && !data.unavailable.length ? t("sun.noViewableTitle") : t("sun.noDataTitle")}</h3>
+          <p>{focus ? t("sun.noAllocatedBody") : data.nodes.length === 0 && !data.unavailable.length
+            ? t("sun.noViewableBody")
+            : t("sun.noDataBody")}</p>
         </div>}
       </div>
       {focus && <SliceDetails selection={focus} slices={slices} mode={mode} choose={setSelected} openFolder={openFolder} />}
-      {emptyNodes.length > 0 && slices.filter((slice) => slice.level === "node").length > 1 && <ul className="storage-slice-list" aria-label="Nodes without allocated bytes">
+      {emptyNodes.length > 0 && slices.filter((slice) => slice.level === "node").length > 1 && <ul className="storage-slice-list" aria-label={t("sun.emptyNodesAria")}>
         {emptyNodes.map((slice) => <li key={slice.id}><button type="button" onClick={() => setSelected(slice.id)}>{slice.label}</button></li>)}
       </ul>}
     </div>}

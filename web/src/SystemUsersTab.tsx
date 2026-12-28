@@ -9,17 +9,13 @@ import { TailnetLinks } from "./TailnetLinks";
 import { cleanLinks, linkKind, linksKey } from "./accountForm";
 import { AdminError, listAccounts, overview, setSystemSources, setSystemTailnet, systemUserProblem, type Overview, type SourceAccess, type SystemView } from "./admin";
 import type { Account } from "./auth";
+import { useI18n } from "./i18n";
 import type { ViewAsTarget } from "./viewAs";
 import "./archive.css";
 import "./accounts.css";
 import "./sessions.css";
 
 type Choice = "none" | "read" | "write";
-const CHOICES: { value: Choice; label: string }[] = [
-  { value: "none", label: "No access" },
-  { value: "read", label: "Read only" },
-  { value: "write", label: "Read and write" },
-];
 const choiceOf = (a: SourceAccess | undefined): Choice => (a ? (a.write ? "write" : "read") : "none");
 
 /** How the view reaches the sources editor: is it open, does it hold unsaved changes, and leave it (`then`: whatever follows, e.g. closing the view). */
@@ -30,6 +26,7 @@ export type SystemCtl = { editing: () => boolean; close: (then?: () => void) => 
  * give it network sources before it signs in) and change the sources of one. The hub checks every name and answers with its own text.
  */
 export function SystemUsersTab({ account, ctl, onViewAs }: { account: Account; ctl?: React.MutableRefObject<SystemCtl | null>; onViewAs?: (target: ViewAsTarget) => void }) {
+  const { t } = useI18n();
   const uid = useId();
   const [data, setData] = useState<{ system: SystemView[]; overview: Overview } | null>(null);
   const [err, setErr] = useState("");
@@ -125,7 +122,7 @@ export function SystemUsersTab({ account, ctl, onViewAs }: { account: Account; c
         }}
         onSaved={(n) => {
           setEditing(null);
-          setStatus(`Sources and Tailscale links of ${n} saved. Its sessions have ended.`);
+          setStatus(t("sys.savedStatus", { name: n }));
           load();
         }}
       />
@@ -134,12 +131,12 @@ export function SystemUsersTab({ account, ctl, onViewAs }: { account: Account; c
 
   return (
     <section className="set-sec sess-list sess-view" aria-labelledby={`${uid}-h`}>
-      <h2 id={`${uid}-h`} ref={listHeading} tabIndex={-1}>System users</h2>
-      <p className="muted">System users are not listed by the hub until they sign in or get a source or a Tailscale link. Users with links are listed too. Add one here to give it network sources or Tailscale links before it signs in. Administrators are named in the hub's settings and cannot be changed here.</p>
+      <h2 id={`${uid}-h`} ref={listHeading} tabIndex={-1}>{t("sys.title")}</h2>
+      <p className="muted">{t("sys.desc")}</p>
       <div className="vault-bar">
-        <button type="button" className="primary" ref={addButton} disabled={!data} aria-expanded={adding} onClick={() => (setStatus(""), setAdding(true))}><Ic.UserPlus aria-hidden="true" /> Add system user</button>
-        <Tip label="Refresh the list"><button type="button" onClick={load}><Ic.RefreshCw aria-hidden="true" /> Refresh</button></Tip>
-        <span className="muted vault-count">{data ? `${data.system.length} ${data.system.length === 1 ? "user" : "users"}` : err ? "" : "Loading..."}</span>
+        <button type="button" className="primary" ref={addButton} disabled={!data} aria-expanded={adding} onClick={() => (setStatus(""), setAdding(true))}><Ic.UserPlus aria-hidden="true" /> {t("sys.addUser")}</button>
+        <Tip label={t("acc.refreshTip")}><button type="button" onClick={load}><Ic.RefreshCw aria-hidden="true" /> {t("common.refresh")}</button></Tip>
+        <span className="muted vault-count">{data ? (data.system.length === 1 ? t("sys.countOne") : t("sys.countMany", { count: data.system.length })) : err ? "" : t("common.loading")}</span>
       </div>
       {adding && (
         <form
@@ -151,7 +148,7 @@ export function SystemUsersTab({ account, ctl, onViewAs }: { account: Account; c
             closeAdd();
           }}
         >
-          <label htmlFor={`${uid}-n`}>System user name</label>
+          <label htmlFor={`${uid}-n`}>{t("sys.userNameLabel")}</label>
           <input
             id={`${uid}-n`}
             ref={nameInput}
@@ -164,45 +161,45 @@ export function SystemUsersTab({ account, ctl, onViewAs }: { account: Account; c
           />
           <Message kind="error" id={`${uid}-e`}>{nameErr}</Message>
           <div className="sys-row">
-            <button type="submit" className="primary"><Ic.ArrowRight aria-hidden="true" /> Continue</button>
-            <button type="button" onClick={closeAdd}><Ic.X aria-hidden="true" /> Cancel</button>
+            <button type="submit" className="primary"><Ic.ArrowRight aria-hidden="true" /> {t("sys.continue")}</button>
+            <button type="button" onClick={closeAdd}><Ic.X aria-hidden="true" /> {t("common.cancel")}</button>
           </div>
         </form>
       )}
       <div className="acc-status" role="status">{status}</div>
       {err && <Message kind="error">{err}</Message>}
-      <div className="vault-wrap" role="region" aria-label="System users table" tabIndex={0}>
+      <div className="vault-wrap" role="region" aria-label={t("sys.tableAria")} tabIndex={0}>
         <table className="ft sys-table">
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Administrator</th>
-              <th>Sources</th>
-              <th>Tailscale</th>
-              <th className="sys-c-num">Sessions</th>
-              <th className="sys-c-act"><span className="visually-hidden">Actions</span></th>
+              <th>{t("acc.colName")}</th>
+              <th>{t("acc.colAdmin")}</th>
+              <th>{t("sys.colSources")}</th>
+              <th>{t("sys.colTailscale")}</th>
+              <th className="sys-c-num">{t("acc.colSessions")}</th>
+              <th className="sys-c-act"><span className="visually-hidden">{t("acc.colActions")}</span></th>
             </tr>
           </thead>
           <tbody>
             {data?.system.map((u) => (
               <tr key={u.name}>
-                <td className="sys-c-name"><bdi>{u.name}</bdi>{account.kind === "sys" && account.name === u.name && <span className="pill">You</span>}</td>
-                <td>{u.admin ? "Yes" : "No"}</td>
+                <td className="sys-c-name"><bdi>{u.name}</bdi>{account.kind === "sys" && account.name === u.name && <span className="pill">{t("acc.you")}</span>}</td>
+                <td>{u.admin ? t("acc.yes") : t("acc.no")}</td>
                 <td className="sys-c-src">
                   {Object.keys(u.sources).length === 0 ? (
-                    <span className="muted">None</span>
+                    <span className="muted">{t("acc.none")}</span>
                   ) : (
                     Object.entries(u.sources).map(([s, a], i) => (
-                      <span key={s}>{i > 0 && ", "}<bdi>{s}</bdi> <span className="muted">{a.write ? "read and write" : "read only"}</span></span>
+                      <span key={s}>{i > 0 && ", "}<bdi>{s}</bdi> <span className="muted">{a.write ? t("sys.readWrite") : t("sys.readOnly")}</span></span>
                     ))
                   )}
                 </td>
                 <td className="sys-c-src">
                   {u.tailnet.length === 0 ? (
-                    <span className="muted">None</span>
+                    <span className="muted">{t("acc.none")}</span>
                   ) : (
                     u.tailnet.map((l, i) => (
-                      <span key={l.subject}>{i > 0 && ", "}<bdi>{l.subject}</bdi> <span className="muted">{l.kind === "tag" ? "tag" : "login"}</span></span>
+                      <span key={l.subject}>{i > 0 && ", "}<bdi>{l.subject}</bdi> <span className="muted">{l.kind === "tag" ? t("sys.tag") : t("sys.login")}</span></span>
                     ))
                   )}
                 </td>
@@ -210,15 +207,15 @@ export function SystemUsersTab({ account, ctl, onViewAs }: { account: Account; c
                 <td className="sys-c-act">
                   <span className="acc-acts">
                     {onViewAs && u.name !== "root" && !(account.kind === "sys" && account.name === u.name) && (
-                      <button type="button" aria-label={`View as ${u.name}`} onClick={() => onViewAs({ kind: "sys", name: u.name })}><Ic.Eye aria-hidden="true" /> View as</button>
+                      <button type="button" aria-label={t("acc.viewAsAria", { name: u.name })} onClick={() => onViewAs({ kind: "sys", name: u.name })}><Ic.Eye aria-hidden="true" /> {t("acc.viewAs")}</button>
                     )}
-                    <button type="button" aria-label={`Edit sources and Tailscale links of ${u.name}`} onClick={() => edit(u)}><Ic.Pencil aria-hidden="true" /> Edit</button>
+                    <button type="button" aria-label={t("sys.editAria", { name: u.name })} onClick={() => edit(u)}><Ic.Pencil aria-hidden="true" /> {t("acc.edit")}</button>
                   </span>
                 </td>
               </tr>
             ))}
             {data && data.system.length === 0 && (
-              <tr><td colSpan={6} className="muted vault-empty">No system users are known yet.</td></tr>
+              <tr><td colSpan={6} className="muted vault-empty">{t("sys.empty")}</td></tr>
             )}
           </tbody>
         </table>
@@ -238,6 +235,12 @@ function SourcesEditor({ account, user, overview: ov, headingRef, closeRef, onCa
   onCancel: (saved: boolean) => void;
   onSaved: (name: string) => void;
 }) {
+  const { t } = useI18n();
+  const choicesList: { value: Choice; label: string }[] = [
+    { value: "none", label: t("acc.choiceNone") },
+    { value: "read", label: t("acc.choiceRead") },
+    { value: "write", label: t("acc.choiceWrite") },
+  ];
   const [choices, setChoices] = useState<Record<string, Choice>>(user.start);
   const [links, setLinks] = useState<string[]>(user.links);
   /** the text typed in the link field and not added */
@@ -294,15 +297,15 @@ function SourcesEditor({ account, user, overview: ov, headingRef, closeRef, onCa
   const clickSave = () => {
     setErr("");
     if (pendingLink) {
-      setErr("Add or clear the link you typed before saving.");
+      setErr(t("acc.pendingLink"));
       linkField.current?.focus();
       return;
     }
     const bad = cleanLinks(links).find((l) => linkKind(l) === null);
-    if (bad !== undefined) return setErr(`This is not a tailnet login or tag: ${bad}`);
+    if (bad !== undefined) return setErr(t("sys.invalidLink", { link: bad }));
     // each call ends the user's sessions: one's own account cannot make a second call after the first
     if (self && sourcesChanged && linksChanged) {
-      setErr("Your own sessions end with each change. Save the sources and the Tailscale links one after the other.");
+      setErr(t("sys.selfBothErr"));
       saveButton.current?.focus();
       return;
     }
@@ -328,14 +331,14 @@ function SourcesEditor({ account, user, overview: ov, headingRef, closeRef, onCa
         await setSystemTailnet(user.name, list);
         setBase((b) => ({ ...b, links: list }));
         savedAny.current = true;
-        done = "Links saved";
+        done = t("sys.linksSaved");
       }
       if (sourcesChanged) {
         try {
           await setSystemSources(user.name, sources);
         } catch (e) {
           // the links went through: say so, or the person would think nothing was saved
-          if (done) throw new AdminError(`${done}; sources not saved: ${(e as Error).message}`, 0);
+          if (done) throw new AdminError(t("sys.sourcesNotSaved", { done, error: (e as Error).message }), 0);
           throw e;
         }
         setBase((b) => ({ ...b, sources: sent }));
@@ -356,46 +359,46 @@ function SourcesEditor({ account, user, overview: ov, headingRef, closeRef, onCa
 
   return (
     <div className="sys-editor sess-view">
-      <h2 className="acc-title" ref={headingRef} tabIndex={-1}>Sources of <bdi>{user.name}</bdi></h2>
+      <h2 className="acc-title" ref={headingRef} tabIndex={-1}>{t("sys.sourcesOf")}<bdi>{user.name}</bdi></h2>
       <fieldset className="acc-fs" disabled={busy} aria-busy={busy || undefined} inert={asking || discarding || undefined}>
-        {user.admin && <p className="muted">This user is an administrator and can use every network source, whatever is chosen here.</p>}
-        {self && <p className="acc-warn"><Ic.AlertTriangle aria-hidden="true" /> <span>This is your own account. Saving signs it out everywhere, also here.</span></p>}
+        {user.admin && <p className="muted">{t("sys.adminAllSources")}</p>}
+        {self && <p className="acc-warn"><Ic.AlertTriangle aria-hidden="true" /> <span>{t("sys.selfWarn")}</span></p>}
         {ov.sources.length === 0 ? (
-          <p className="muted">No network sources are configured.</p>
+          <p className="muted">{t("acc.noNetworkSources")}</p>
         ) : (
           <ul className="acc-sources">
             {ov.sources.map((s) => (
               <li key={s.name}>
                 <span className="acc-src-name"><bdi>{s.name}</bdi> <span className="muted">{s.type}</span></span>
-                <Dropdown label={`Access to ${s.name}`} value={choices[s.name] ?? "none"} options={CHOICES} disabled={busy} onChange={(v) => setChoices((c) => ({ ...c, [s.name]: v as Choice }))} />
+                <Dropdown label={t("acc.accessToAria", { name: s.name })} value={choices[s.name] ?? "none"} options={choicesList} disabled={busy} onChange={(v) => setChoices((c) => ({ ...c, [s.name]: v as Choice }))} />
               </li>
             ))}
           </ul>
         )}
         {gone.length > 0 && (
-          <p className="muted">Not configured now: {gone.map((s, i) => <span key={s}>{i > 0 && ", "}<bdi>{s}</bdi></span>)}. Saving leaves these grants out, which ends them.</p>
+          <p className="muted">{t("sys.goneBefore")}{gone.map((s, i) => <span key={s}>{i > 0 && ", "}<bdi>{s}</bdi></span>)}{t("sys.goneAfter")}</p>
         )}
         <TailnetLinks links={links} mode={ov.tailscale} disabled={busy} start={base.links} pending={pending} onPending={setPending} inputRef={linkField} onChange={setLinks} />
         <div className="acc-actions">
           <Message kind="error" id={errId} className="acc-err">{err}</Message>
-          <button type="button" onClick={() => requestClose()}><Ic.X aria-hidden="true" /> Cancel</button>
+          <button type="button" onClick={() => requestClose()}><Ic.X aria-hidden="true" /> {t("common.cancel")}</button>
           <button type="button" className="primary" ref={saveButton} disabled={busy || !dirty} aria-busy={busy || undefined} aria-describedby={errId} onClick={clickSave}>
-            <Ic.Check aria-hidden="true" /> {busy ? "Saving…" : "Save"}
+            <Ic.Check aria-hidden="true" /> {busy ? t("acc.saving") : t("common.save")}
           </button>
         </div>
       </fieldset>
       {discarding && (
-        <Modal title="Discard changes?" onClose={() => setDiscarding(false)} describedBy={errId + "-d"}>
-          <p id={errId + "-d"} className="pad0">The changes to these sources and links have not been saved.</p>
+        <Modal title={t("acc.discardTitle")} onClose={() => setDiscarding(false)} describedBy={errId + "-d"}>
+          <p id={errId + "-d"} className="pad0">{t("sys.discardBody")}</p>
           <div className="modal-actions">
-            <button type="button" autoFocus onClick={() => setDiscarding(false)}><Ic.Undo2 aria-hidden="true" /> Keep editing</button>
-            <button type="submit" className="danger" onClick={() => (setDiscarding(false), (afterDiscard.current ?? leave)())}><Ic.Trash2 aria-hidden="true" /> Discard</button>
+            <button type="button" autoFocus onClick={() => setDiscarding(false)}><Ic.Undo2 aria-hidden="true" /> {t("acc.keepEditing")}</button>
+            <button type="submit" className="danger" onClick={() => (setDiscarding(false), (afterDiscard.current ?? leave)())}><Ic.Trash2 aria-hidden="true" /> {t("acc.discard")}</button>
           </div>
         </Modal>
       )}
       {asking && (
-        <ConfirmDialog title="Change your own account" confirm="Save and sign out" busy={busy} onClose={() => setAsking(false)} onConfirm={() => void save()}>
-          Saving signs this account out everywhere, also here. This page reloads.
+        <ConfirmDialog title={t("acc.changeOwnTitle")} confirm={t("acc.saveAndSignOut")} busy={busy} onClose={() => setAsking(false)} onConfirm={() => void save()}>
+          {t("sys.selfReload")}
         </ConfirmDialog>
       )}
     </div>

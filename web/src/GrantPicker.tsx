@@ -4,6 +4,7 @@ import * as Ic from "lucide-react";
 import { isComposing } from "./ime";
 import { Modal } from "./ArchiveDialog";
 import { api, type Entry } from "./api";
+import { useI18n } from "./i18n";
 import "./archive.css";
 import "./accounts.css";
 
@@ -17,6 +18,7 @@ const isDir = (e: Entry) => e.type === "dir" || (e.type === "symlink" && e.linkD
  * form of the path, not that it exists.
  */
 export function GrantPicker({ node, onPick, onClose }: { node: string; onPick: (path: string) => void; onClose: () => void }) {
+  const { t } = useI18n();
   const [path, setPath] = useState("/");
   /** the folder to list; `n` lists it again when the same path is asked for twice */
   const [at, setAt] = useState({ dir: "/", n: 0 });
@@ -30,11 +32,11 @@ export function GrantPicker({ node, onPick, onClose }: { node: string; onPick: (
     api.list(node, at.dir, false, ac.signal).then(
       (r) => setResult({ dirs: r.entries.filter(isDir).map((e) => e.name).sort((a, b) => a.localeCompare(b)) }),
       (e: Error) => {
-        if (!ac.signal.aborted) setResult({ err: e.message || "The folder could not be listed." });
+        if (!ac.signal.aborted) setResult({ err: e.message || t("grant.listFailed") });
       },
     );
     return () => ac.abort();
-  }, [node, at]);
+  }, [node, at, t]);
   /** Lists `dir`; the typed path stays as it is unless `show` puts `dir` in the field. */
   const list = (dir: string, show: boolean) => {
     if (show) setPath(dir);
@@ -42,12 +44,12 @@ export function GrantPicker({ node, onPick, onClose }: { node: string; onPick: (
   };
   const typed = path.trim();
   return (
-    <Modal title="Add folder" onClose={onClose} wide describedBy={noteId}>
+    <Modal title={t("grant.title")} onClose={onClose} wide describedBy={noteId}>
       <p id={noteId} className="pad0 acc-note">
-        A folder on <bdi>{node}</bdi>. Pick one below or type its path. The list shows what you can see; the account sees what its run-as user can.
+        {t("grant.noteBefore")}<bdi>{node}</bdi>{t("grant.noteAfter")}
       </p>
       <div className="acc-pick-path">
-        <label htmlFor={fieldId}>Folder path</label>
+        <label htmlFor={fieldId}>{t("grant.folderPath")}</label>
         <div className="acc-pick-row">
           <input
             id={fieldId}
@@ -62,17 +64,17 @@ export function GrantPicker({ node, onPick, onClose }: { node: string; onPick: (
               }
             }}
           />
-          <button type="button" disabled={!typed.startsWith("/")} onClick={() => list(typed, false)}><Ic.FolderSearch aria-hidden="true" /> List</button>
+          <button type="button" disabled={!typed.startsWith("/")} onClick={() => list(typed, false)}><Ic.FolderSearch aria-hidden="true" /> {t("grant.list")}</button>
         </div>
       </div>
-      <div className="acc-pick-list" role="region" aria-label="Folders" aria-busy={!result.dirs && !result.err} tabIndex={0}>
-        <div className="acc-pick-at muted">In <bdi>{at.dir}</bdi></div>
+      <div className="acc-pick-list" role="region" aria-label={t("grant.foldersAria")} aria-busy={!result.dirs && !result.err} tabIndex={0}>
+        <div className="acc-pick-at muted">{t("grant.inDir")}<bdi>{at.dir}</bdi></div>
         {result.err && <Message kind="error">{result.err}</Message>}
-        {!result.dirs && !result.err && <div className="muted acc-pick-empty">Loading...</div>}
+        {!result.dirs && !result.err && <div className="muted acc-pick-empty">{t("common.loading")}</div>}
         <ul>
           {at.dir !== "/" && (
             <li>
-              <button type="button" onClick={() => list(parent(at.dir), true)}><Ic.CornerLeftUp aria-hidden="true" /> Up one folder</button>
+              <button type="button" onClick={() => list(parent(at.dir), true)}><Ic.CornerLeftUp aria-hidden="true" /> {t("grant.upOne")}</button>
             </li>
           )}
           {result.dirs?.map((name) => (
@@ -81,11 +83,11 @@ export function GrantPicker({ node, onPick, onClose }: { node: string; onPick: (
             </li>
           ))}
         </ul>
-        {result.dirs && result.dirs.length === 0 && <div className="muted acc-pick-empty">No folders here.</div>}
+        {result.dirs && result.dirs.length === 0 && <div className="muted acc-pick-empty">{t("grant.empty")}</div>}
       </div>
       <div className="modal-actions">
-        <button type="button" onClick={onClose}><Ic.X aria-hidden="true" /> Cancel</button>
-        <button type="submit" disabled={!typed.startsWith("/")} onClick={() => typed.startsWith("/") && onPick(typed)}><Ic.FolderPlus aria-hidden="true" /> Add folder</button>
+        <button type="button" onClick={onClose}><Ic.X aria-hidden="true" /> {t("common.cancel")}</button>
+        <button type="submit" disabled={!typed.startsWith("/")} onClick={() => typed.startsWith("/") && onPick(typed)}><Ic.FolderPlus aria-hidden="true" /> {t("grant.title")}</button>
       </div>
     </Modal>
   );

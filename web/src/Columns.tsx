@@ -9,7 +9,10 @@ import {
   COLUMNS, COLUMN_KEY, KEY_STEP, clampWidth, isDefault, isShown, parseColumns, resetColumns, resetWidth, serialiseColumns, setWidth, toggleColumn,
   totalWidth, visibleColumns, widthOf, type ColDef, type ColId, type ColumnState,
 } from "./columns";
+import { t, useT, type MessageKey } from "./i18n";
 import "./columns.css";
+
+const colLabel = (c: ColDef) => t(`col.${c.id}` as MessageKey);
 
 /** Width of the optional Git column, which is not user-configurable. */
 export const GIT_COL_W = 144;
@@ -75,14 +78,14 @@ export function dataCell(c: ColDef, en: Entry, isDir: boolean, stored?: StoredSi
   const cls = (c.align ? "num" : "txt") + " c-" + c.id;
   switch (c.id) {
     case "size": return <td key={c.id} role="gridcell" className={cls}>{
-      stored ? <Tip label={calculating ? `${sizeAge(stored)} · Calculating size` : sizeAge(stored)}><span>{fmtSize(stored.bytes)}{calculating && <span className="muted"> …</span>}</span></Tip>
-        : calculating ? <span className="muted">Calculating…</span>
+      stored ? <Tip label={calculating ? t("col.calculatingSize", { age: sizeAge(stored) }) : sizeAge(stored)}><span>{fmtSize(stored.bytes)}{calculating && <span className="muted"> …</span>}</span></Tip>
+        : calculating ? <span className="muted">{t("col.calculating")}</span>
         : isDir ? (sizesTruncated
-          ? <Tip label="Size unknown. The stored size list is incomplete."><span className="muted" aria-label="Size unknown">–</span></Tip>
-          : <span className="muted" aria-label="Size unknown">–</span>)
+          ? <Tip label={t("col.sizeUnknownIncomplete")}><span className="muted" aria-label={t("col.sizeUnknown")}>–</span></Tip>
+          : <span className="muted" aria-label={t("col.sizeUnknown")}>–</span>)
         : fmtSize(en.size)
     }</td>;
-    case "mtime": return <td key={c.id} role="gridcell" className={cls}>{en.locked ? <span className="net-badge locked" title="The store hides this by policy (read_all_exclude_tenants): every request on it is refused">hidden by policy</span> : fmtDate(en.mtime)}</td>;
+    case "mtime": return <td key={c.id} role="gridcell" className={cls}>{en.locked ? <span className="net-badge locked" title={t("col.hiddenByPolicyTip")}>{t("col.hiddenByPolicy")}</span> : fmtDate(en.mtime)}</td>;
     case "type": return <td key={c.id} role="gridcell" className={cls}>{typeLabel(en, isDir)}</td>;
     case "mode": return <td key={c.id} role="gridcell" className={cls + " mono"}>{fmtMode(en.mode, en.type)}</td>;
     default: return null;
@@ -90,10 +93,10 @@ export function dataCell(c: ColDef, en: Entry, isDir: boolean, stored?: StoredSi
 }
 
 export function typeLabel(en: Entry, isDir: boolean): string {
-  if (en.type === "symlink") return isDir ? "Folder link" : "Link";
-  if (isDir) return "Folder";
+  if (en.type === "symlink") return isDir ? t("col.folderLink") : t("col.link");
+  if (isDir) return t("col.folder");
   const dot = en.name.lastIndexOf(".");
-  return dot > 0 && dot < en.name.length - 1 ? en.name.slice(dot + 1).toUpperCase() + " file" : "File";
+  return dot > 0 && dot < en.name.length - 1 ? t("col.extFile", { ext: en.name.slice(dot + 1).toUpperCase() }) : t("col.file");
 }
 
 /** Widest content of one column, measured with canvas text metrics (cheap even for thousands of rows). */
@@ -148,7 +151,7 @@ function Handle({ col, s, label }: { col: ColDef; s: ColumnState; label: string 
       className="colh-handle"
       role="separator"
       aria-orientation="vertical"
-      aria-label={`Resize ${label} column`}
+      aria-label={t("col.resize", { label })}
       aria-valuenow={w}
       aria-valuemin={col.min}
       aria-valuemax={col.max}
@@ -201,13 +204,13 @@ export function columnMenu(): MenuItem[] {
   const s = load();
   return [
     ...COLUMNS.map((c): MenuItem => ({
-      label: c.label,
+      label: colLabel(c),
       checked: isShown(s, c.id),
       disabled: c.id === "name",
       onSelect: () => commit(toggleColumn(load(), c.id)),
     })),
     "sep",
-    { label: "Reset columns", disabled: isDefault(s), onSelect: () => commit(resetColumns()) },
+    { label: t("col.resetColumns"), disabled: isDefault(s), onSelect: () => commit(resetColumns()) },
   ];
 }
 
@@ -219,6 +222,7 @@ export function HeaderRow({ s, cols, git, sort, onSort, onMenu }: {
   onSort: (key: SortKey) => void;
   onMenu: (x: number, y: number, items: MenuItem[]) => void;
 }) {
+  const tr = useT();
   return (
     <tr
       role="row"
@@ -233,6 +237,7 @@ export function HeaderRow({ s, cols, git, sort, onSort, onMenu }: {
     >
       {cols.map((c, i) => {
         const on = c.sort && sort.key === c.sort;
+        const lbl = tr(`col.${c.id}` as MessageKey);
         const th = (
           <th
             key={c.id}
@@ -244,13 +249,13 @@ export function HeaderRow({ s, cols, git, sort, onSort, onMenu }: {
           >
             {c.sort ? (
               <button type="button" className="colh-btn" onClick={() => onSort(c.sort!)}>
-                {c.label}
+                {lbl}
                 {on ? sort.asc ? <ChevronUp aria-hidden="true" /> : <ChevronDown aria-hidden="true" /> : null}
               </button>
             ) : (
-              <span className="colh-txt">{c.label}</span>
+              <span className="colh-txt">{lbl}</span>
             )}
-            <Handle col={c} s={s} label={c.label} />
+            <Handle col={c} s={s} label={lbl} />
           </th>
         );
         return i === 0 && git ? [th, <th key="git" scope="col" role="columnheader" className="colh git-th c-git"><span className="colh-txt">Git</span></th>] : th;

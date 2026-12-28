@@ -2,54 +2,56 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as Ic from "lucide-react";
 import { TechnicalGlossary } from "./TechnicalGlossary";
 import { backdropClose, resetDialogScroll } from "./dialogFocus";
+import { useI18n, type MessageKey } from "./i18n";
 
-const GROUPS: { title: string; rows: [string, string][] }[] = [
+const GROUPS: { titleKey: MessageKey; rows: { key: string; keyMsg?: MessageKey; descKey: MessageKey }[] }[] = [
   {
-    title: "Navigate",
+    titleKey: "kbd.groupNavigate",
     rows: [
-      ["Up / Down", "Move the cursor (Shift extends the selection)"],
-      ["Home / End", "First / last entry"],
-      ["Page Up / Page Down", "Move by ten entries"],
-      ["Enter", "Open folder or file"],
-      ["Backspace / Alt+Up", "Go to the parent folder"],
-      ["Alt+PageDown / Alt+PageUp", "Next / previous panel's file list (Tab and Shift+Tab move through the controls as usual)"],
-      ["Ctrl+F", "Filter this folder by name"],
-      ["Alt+P", "Add this panel to / remove it from the selected panels (Ctrl/Cmd+click on items in another panel does the same)"],
-      ["Alt+Shift+Arrows", "Dock this panel beside the previous / next panel (or drag the grip at the top left of the panel: edge splits, centre swaps places)"],
-      ["Alt+S", "Open the Storage view as a panel beside this one, or move to it (also the Storage button in the sidebar)"],
-      ["Ctrl+Shift+F", "Search under this folder (name, glob, regex, file content)"],
-      ["Esc", "Clear filter, then selection"],
+      { key: "Up / Down", descKey: "kbd.navUpDown" },
+      { key: "Home / End", descKey: "kbd.navHomeEnd" },
+      { key: "Page Up / Page Down", descKey: "kbd.navPage" },
+      { key: "Enter", descKey: "kbd.navEnter" },
+      { key: "Backspace / Alt+Up", descKey: "kbd.navParent" },
+      { key: "Alt+PageDown / Alt+PageUp", descKey: "kbd.navPanels" },
+      { key: "Ctrl+F", descKey: "kbd.navFilter" },
+      { key: "Alt+P", descKey: "kbd.navMultiPanel" },
+      { key: "Alt+Shift+Arrows", descKey: "kbd.navDock" },
+      { key: "Alt+S", descKey: "kbd.navStorage" },
+      { key: "Ctrl+Shift+F", descKey: "kbd.navSearch" },
+      { key: "Esc", descKey: "kbd.navEsc" },
     ],
   },
   {
-    title: "Select",
+    titleKey: "kbd.groupSelect",
     rows: [
-      ["Ctrl+A", "Select all (visible) entries"],
-      ["Ctrl+click / Shift+click", "Toggle / range select"],
+      { key: "Ctrl+A", descKey: "kbd.selAll" },
+      { key: "Ctrl+click / Shift+click", descKey: "kbd.selClick" },
     ],
   },
   {
-    title: "Act",
+    titleKey: "kbd.groupAct",
     rows: [
-      ["F2", "Rename"],
-      ["Alt+Enter", "Properties in the side panel"],
-      ["F4", "Edit in the built-in editor"],
-      ["F5", "Copy selection to the next panel"],
-      ["F6", "Move selection to the next panel"],
-      ["F7", "New folder"],
-      ["Alt+N / Alt+U", "New file / upload files into this folder"],
-      ["Alt+R / Alt+C", "Refresh the folder / copy its path"],
-      ["Del", "Move to trash"],
-      ["Shift+Del", "Delete permanently (asks first)"],
-      ["Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste (across panels and nodes)"],
-      ["Context menu: Copy to folder / Move to folder", "Choose any online node and destination folder"],
-      ["Shift+F10 / Menu key", "Context menu"],
-      ["?", "This help"],
+      { key: "F2", descKey: "kbd.actRename" },
+      { key: "Alt+Enter", descKey: "kbd.actProps" },
+      { key: "F4", descKey: "kbd.actEdit" },
+      { key: "F5", descKey: "kbd.actCopyNext" },
+      { key: "F6", descKey: "kbd.actMoveNext" },
+      { key: "F7", descKey: "kbd.actNewFolder" },
+      { key: "Alt+N / Alt+U", descKey: "kbd.actNewUpload" },
+      { key: "Alt+R / Alt+C", descKey: "kbd.actRefreshCopy" },
+      { key: "Del", descKey: "kbd.actTrash" },
+      { key: "Shift+Del", descKey: "kbd.actDelete" },
+      { key: "Ctrl+C / Ctrl+X / Ctrl+V", descKey: "kbd.actClipboard" },
+      { key: "context-transfer", keyMsg: "kbd.actContextTransferKey", descKey: "kbd.actContextTransfer" },
+      { key: "Shift+F10 / Menu key", descKey: "kbd.actContextMenu" },
+      { key: "?", descKey: "kbd.actHelp" },
     ],
   },
 ];
 
 export function ShortcutHelp({ onClose }: { onClose: () => void }) {
+  const { t } = useI18n();
   const ref = useRef<HTMLDivElement>(null);
   const opener = useRef<HTMLElement | null>(document.activeElement as HTMLElement | null);
   const [helpKeyEnabled, setHelpKeyEnabled] = useState(() => {
@@ -92,21 +94,24 @@ export function ShortcutHelp({ onClose }: { onClose: () => void }) {
         className="modal wide kbd-help"
         role="dialog"
         aria-modal="true"
-        aria-label="Keyboard shortcuts"
+        aria-label={t("kbd.title")}
         tabIndex={-1}
         onKeyDown={trap}
       >
-        <h2>Keyboard shortcuts</h2>
+        <h2>{t("kbd.title")}</h2>
         {GROUPS.map((g) => (
-          <section key={g.title}>
-            <h3>{g.title}</h3>
+          <section key={g.titleKey}>
+            <h3>{t(g.titleKey)}</h3>
             <dl>
-              {g.rows.map(([k, d]) => (
-                <div key={k}>
-                  <dt>{k.split(" / ").map((x, i) => (i ? [" / ", <kbd key={x}>{x}</kbd>] : <kbd key={x}>{x}</kbd>))}</dt>
-                  <dd>{d}</dd>
-                </div>
-              ))}
+              {g.rows.map((r) => {
+                const label = r.keyMsg ? t(r.keyMsg) : r.key;
+                return (
+                  <div key={r.key}>
+                    <dt>{label.split(" / ").map((x, i) => (i ? [" / ", <kbd key={x}>{x}</kbd>] : <kbd key={x}>{x}</kbd>))}</dt>
+                    <dd>{t(r.descKey)}</dd>
+                  </div>
+                );
+              })}
             </dl>
           </section>
         ))}
@@ -121,11 +126,11 @@ export function ShortcutHelp({ onClose }: { onClose: () => void }) {
               try { localStorage.setItem("filedeck.help-key-disabled", String(!enabled)); } catch { /* page-session choice still applies to this dialog */ }
             }}
           />
-          Enable the single-character ? shortcut (you can always open this help with the keyboard button)
+          {t("kbd.enableHelpKey")}
         </label>
         <TechnicalGlossary />
         <div className="modal-actions">
-          <button type="button" onClick={onClose}><Ic.X /> Close</button>
+          <button type="button" onClick={onClose}><Ic.X /> {t("common.close")}</button>
         </div>
       </div>
     </div>

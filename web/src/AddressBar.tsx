@@ -10,6 +10,7 @@ import { useBookmarks } from "./bookmarks";
 import { getRecents, pushRecent } from "./recents";
 import { firstCrumb, homeOf, noAccessHome } from "./nodeHome";
 import { Tip } from "./Tooltip";
+import { t, useT } from "./i18n";
 import * as Ic from "lucide-react";
 
 interface Item {
@@ -22,7 +23,7 @@ interface Item {
   select?: string;
 }
 const ICON = { node: Server, dir: Folder, file: FileIcon, bookmark: Star, recent: History } as const;
-const KIND = { node: "node", dir: "folder", file: "file", bookmark: "bookmark", recent: "recent" } as const;
+const KIND = { node: "addr.kind.node", dir: "addr.kind.dir", file: "addr.kind.file", bookmark: "addr.kind.bookmark", recent: "addr.kind.recent" } as const;
 const MAX_ITEMS = 40;
 const crumbsOf = (p: string) => p.split("/").filter(Boolean);
 
@@ -45,7 +46,7 @@ const rootBases = (fallbackNode: string, known: NodeInfo[]): AddressBase[] => {
   return all.flatMap((n) =>
     n.roots?.length
       ? n.roots.map((r, i) => ({ node: n.name, path: r, label: i === 0 ? n.name : `${n.name}:${r}`, kind: n.kind ?? "node" }))
-      : [{ node: n.name, path: "/", label: n.kind === "source" ? `${n.name} (${n.type === "objectstore" ? "object store" : (n.type ?? "network")})` : n.name, kind: n.kind ?? "node" }],
+      : [{ node: n.name, path: "/", label: n.kind === "source" ? `${n.name} (${n.type === "objectstore" ? t("addr.objectStore") : (n.type ?? t("addr.network"))})` : n.name, kind: n.kind ?? "node" }],
   );
 };
 const loadBases = async (fallbackNode: string): Promise<AddressBase[]> => {
@@ -183,7 +184,9 @@ interface Props {
  * The panel's location as a URI (`node-a:/home/user`). Idle it shows clickable path segments; click, focus or
  * Ctrl+L turns it into a combobox input with suggestions (nodes, child folders, bookmarks, recents).
  */
-export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, label = "Breadcrumb" }: Props) {
+export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, label }: Props) {
+  const t = useT();
+  const navLabel = label ?? t("addr.breadcrumb");
   const here = fmtAddr(node, path);
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(here);
@@ -409,7 +412,7 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
         end(true);
         return;
       }
-      setError(`Cannot open ${fmtAddr(p.node, p.path)}: ${(e as Error).message || "not found"}`);
+      setError(t("addr.cannotOpen", { target: fmtAddr(p.node, p.path), reason: (e as Error).message || t("addr.notFound") }));
       setBusy(false);
     }
   };
@@ -450,14 +453,14 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
     () =>
       editing && items.length && box
         ? (
-            <ul id={listId} role="listbox" aria-label="Address suggestions" className="addr-list" style={{ left: box.left, top: box.top, width: box.width }} onMouseDown={(e) => e.preventDefault()}>
+            <ul id={listId} role="listbox" aria-label={t("addr.suggestions")} className="addr-list" style={{ left: box.left, top: box.top, width: box.width }} onMouseDown={(e) => e.preventDefault()}>
               {items.map((it, i) => {
                 const Ico = ICON[it.kind];
                 return (
                   <li key={it.key} id={`${listId}-${i}`} role="option" aria-selected={i === cur} className={i === cur ? "cur" : ""} onMouseMove={() => cur !== i && setCur(i)} onClick={() => void submit(it.uri, it)}>
                     <Ico aria-hidden="true" />
                     <span className="addr-uri">{it.uri}</span>
-                    <span className="addr-kind">{KIND[it.kind]}</span>
+                    <span className="addr-kind">{t(KIND[it.kind])}</span>
                   </li>
                 );
               })}
@@ -465,7 +468,7 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
           )
         : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [editing, items, box, cur, listId, busy, nodes],
+    [editing, items, box, cur, listId, busy, nodes, t],
   );
 
   /** Explorer-style: the chevron after a segment lists that folder's sub-folders. */
@@ -474,7 +477,7 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
     popOpener.current = btn;
     const anchor = anchorOf(btn);
     const next = crumbs[crumbsOf(dirPath).length];
-    setPop({ kind: "dir", path: dirPath, anchor, items: [{ key: "load", label: "Loading..." }] });
+    setPop({ kind: "dir", path: dirPath, anchor, items: [{ key: "load", label: t("common.loading") }] });
     let items: PopItem[];
     try {
       const r = await api.list(node, dirPath, hidden);
@@ -486,9 +489,9 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
           const p = (dirPath === "/" ? "" : dirPath) + "/" + e.name;
           return { key: p, label: e.name, Icon: Folder, ...(e.name === next ? { on: true } : {}), pick: () => onGo(node, p) };
         });
-      if (!items.length) items = [{ key: "none", label: "No sub-folders" }];
+      if (!items.length) items = [{ key: "none", label: t("addr.noSubfolders") }];
     } catch (e) {
-      items = [{ key: "err", label: (e as Error).message || "Cannot list this folder" }];
+      items = [{ key: "err", label: (e as Error).message || t("addr.cannotList") }];
     }
     setPop((p) => (p?.kind === "dir" && p.path === dirPath ? { ...p, items } : p));
   };
@@ -501,14 +504,14 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
     const seen = new Set(visited.current.map((w) => fmtAddr(w.node, w.path)));
     const global = getRecents().filter((w) => !seen.has(fmtAddr(w.node, w.path))).slice(0, 15);
     const items: PopItem[] = [
-      ...(mine.length ? [{ key: "h1", label: "This panel", head: true }, ...mine.map(go)] : []),
-      ...(global.length ? [{ key: "h2", label: "Recent locations", head: true }, ...global.map(go)] : []),
+      ...(mine.length ? [{ key: "h1", label: t("addr.thisPanel"), head: true }, ...mine.map(go)] : []),
+      ...(global.length ? [{ key: "h2", label: t("addr.recentLocations"), head: true }, ...global.map(go)] : []),
     ];
-    setPop({ kind: "recent", anchor: anchorOf(btn), items: items.length ? items : [{ key: "none", label: "No recent locations yet" }] });
+    setPop({ kind: "recent", anchor: anchorOf(btn), items: items.length ? items : [{ key: "none", label: t("addr.noRecents") }] });
   };
 
   const basePicker = (
-    <Dropdown className="addr-base" label="Location base" value={baseKey(selectedBase)} disabled={busy} onChange={changeBase} options={baseOptions.map((base) => ({ value: baseKey(base), label: base.label }))} />
+    <Dropdown className="addr-base" label={t("addr.locationBase")} value={baseKey(selectedBase)} disabled={busy} onChange={changeBase} options={baseOptions.map((base) => ({ value: baseKey(base), label: base.label }))} />
   );
 
   const remainderCrumbs = baseRemainder(currentBase, path).split("/").filter(Boolean);
@@ -554,7 +557,7 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
   const openMore = (btn: HTMLElement) => {
     if (pop?.kind === "more") return setPop(null);
     popOpener.current = btn;
-    setPop({ kind: "more", anchor: anchorOf(btn), items: [{ key: "h", label: "Parent folders", head: true }, ...hiddenSegs.map((sg): PopItem => ({ key: sg.path, label: sg.label, Icon: Folder, pick: () => onGo(currentBase.node, sg.path) }))] });
+    setPop({ kind: "more", anchor: anchorOf(btn), items: [{ key: "h", label: t("addr.parentFolders"), head: true }, ...hiddenSegs.map((sg): PopItem => ({ key: sg.path, label: sg.label, Icon: Folder, pick: () => onGo(currentBase.node, sg.path) }))] });
   };
 
   if (editing) {
@@ -565,7 +568,7 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
             ref={input}
             type="text"
             role="combobox"
-            aria-label="Address"
+            aria-label={t("addr.address")}
             aria-autocomplete="list"
             aria-expanded={items.length > 0}
             aria-controls={listId}
@@ -588,14 +591,14 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
             <span className="addr-warn"><TriangleAlert aria-hidden="true" /></span>
           </Tip>
         )}
-        <Tip label="Recent locations">
-          <button type="button" className={"addr-recent" + (pop?.kind === "recent" ? " open" : "")} aria-label="Recent locations" aria-haspopup="menu" aria-expanded={pop?.kind === "recent"} onMouseDown={(e) => e.preventDefault()} onClick={(e) => openRecents(e.currentTarget)}>
+        <Tip label={t("addr.recentLocations")}>
+          <button type="button" className={"addr-recent" + (pop?.kind === "recent" ? " open" : "")} aria-label={t("addr.recentLocations")} aria-haspopup="menu" aria-expanded={pop?.kind === "recent"} onMouseDown={(e) => e.preventDefault()} onClick={(e) => openRecents(e.currentTarget)}>
             <Ic.History aria-hidden="true" />
           </button>
         </Tip>
-        <span className="sr-only" role="status">{error || (items.length ? `${items.length} suggestion${items.length === 1 ? "" : "s"}` : "")}</span>
+        <span className="sr-only" role="status">{error || (items.length ? (items.length === 1 ? t("addr.suggestionCountOne") : t("addr.suggestionCount", { count: items.length })) : "")}</span>
         {list}
-        {pop && <Pop anchor={pop.anchor} items={pop.items} label={pop.kind === "dir" ? "Folders" : pop.kind === "more" ? "Parent folders" : "Recent locations"} opener={popOpener.current} onClose={closePop} />}
+        {pop && <Pop anchor={pop.anchor} items={pop.items} label={pop.kind === "dir" ? t("addr.folders") : pop.kind === "more" ? t("addr.parentFolders") : t("addr.recentLocations")} opener={popOpener.current} onClose={closePop} />}
       </div>
     );
   }
@@ -608,39 +611,39 @@ export function AddressBar({ node, path, active, hidden, onGo, onCrumbMenu, labe
       }
     }}>
       {basePicker}
-      <nav className={"crumbs" + (tight ? " tight" : "")} aria-label={label} ref={navRef}>
+      <nav className={"crumbs" + (tight ? " tight" : "")} aria-label={navLabel} ref={navRef}>
         {shownSegs.map(({ sg, i }) => (
           <span className={"crumb" + (i === segs.length - 1 ? " last" : "")} key={sg.path}>
             {i === (foldRoot ? segs.length - 1 : folded + 1) && hiddenSegs.length > 0 && (
-              <Tip label="Show the hidden parent folders">
-                <button type="button" className={"crumb-more" + (pop?.kind === "more" ? " open" : "")} aria-label="Show hidden parent folders" aria-haspopup="menu" aria-expanded={pop?.kind === "more"} onClick={(e) => openMore(e.currentTarget)}>
+              <Tip label={t("addr.showHiddenParentsTip")}>
+                <button type="button" className={"crumb-more" + (pop?.kind === "more" ? " open" : "")} aria-label={t("addr.showHiddenParents")} aria-haspopup="menu" aria-expanded={pop?.kind === "more"} onClick={(e) => openMore(e.currentTarget)}>
                   <Ic.Ellipsis aria-hidden="true" />
                 </button>
               </Tip>
             )}
-            <Tip label={i === 0 ? (first.granted ? <>Granted folder on <bdi>{currentBase.node}</bdi></> : <>Root of <bdi>{currentBase.label}</bdi></>) : <bdi>{sg.path}</bdi>}>
+            <Tip label={i === 0 ? (first.granted ? <>{t("addr.grantedFolderOn")}<bdi>{currentBase.node}</bdi></> : <>{t("addr.rootOf")}<bdi>{currentBase.label}</bdi></>) : <bdi>{sg.path}</bdi>}>
               <button type="button" className={i === segs.length - 1 ? "here" : ""} onClick={() => onGo(currentBase.node, sg.path)} onContextMenu={(e) => onCrumbMenu(e, sg.path)}>
                 {i === 0 ? <Ic.HardDrive aria-hidden="true" /> : null}
                 <span className="crumb-t"><bdi>{sg.label}</bdi></span>
               </button>
             </Tip>
-            <Tip label={`Folders in ${sg.path}`}>
-              <button type="button" className={"crumb-sep" + (pop?.kind === "dir" && pop.path === sg.path ? " open" : "")} aria-label={`Folders in ${sg.path}`} aria-haspopup="menu" aria-expanded={pop?.kind === "dir" && pop.path === sg.path} onClick={(e) => void openDirs(sg.path, e.currentTarget)}>
+            <Tip label={t("addr.foldersIn", { path: sg.path })}>
+              <button type="button" className={"crumb-sep" + (pop?.kind === "dir" && pop.path === sg.path ? " open" : "")} aria-label={t("addr.foldersIn", { path: sg.path })} aria-haspopup="menu" aria-expanded={pop?.kind === "dir" && pop.path === sg.path} onClick={(e) => void openDirs(sg.path, e.currentTarget)}>
                 <Ic.ChevronRight aria-hidden="true" />
               </button>
             </Tip>
           </span>
         ))}
       </nav>
-      <Tip label="Edit the address" shortcut="Ctrl+L">
-        <span ref={editBtn} className="addr-fill" role="button" tabIndex={0} aria-label="Edit address" onClick={begin} onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), begin())} />
+      <Tip label={t("addr.editAddressTip")} shortcut="Ctrl+L">
+        <span ref={editBtn} className="addr-fill" role="button" tabIndex={0} aria-label={t("addr.editAddress")} onClick={begin} onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), begin())} />
       </Tip>
-      <Tip label="Recent locations">
-        <button type="button" className={"addr-recent" + (pop?.kind === "recent" ? " open" : "")} aria-label="Recent locations" aria-haspopup="menu" aria-expanded={pop?.kind === "recent"} onClick={(e) => openRecents(e.currentTarget)}>
+      <Tip label={t("addr.recentLocations")}>
+        <button type="button" className={"addr-recent" + (pop?.kind === "recent" ? " open" : "")} aria-label={t("addr.recentLocations")} aria-haspopup="menu" aria-expanded={pop?.kind === "recent"} onClick={(e) => openRecents(e.currentTarget)}>
           <Ic.History aria-hidden="true" />
         </button>
       </Tip>
-      {pop && <Pop anchor={pop.anchor} items={pop.items} label={pop.kind === "dir" ? "Folders" : pop.kind === "more" ? "Parent folders" : "Recent locations"} opener={popOpener.current} onClose={closePop} />}
+      {pop && <Pop anchor={pop.anchor} items={pop.items} label={pop.kind === "dir" ? t("addr.folders") : pop.kind === "more" ? t("addr.parentFolders") : t("addr.recentLocations")} opener={popOpener.current} onClose={closePop} />}
     </div>
   );
 }

@@ -8,6 +8,7 @@ import { Tip } from "./Tooltip";
 import * as Ic from "lucide-react";
 import { useDialogFocus } from "./dialogFocus";
 import { trashKey, trashSummary } from "./trashNav";
+import { useI18n } from "./i18n";
 
 type Dlg =
   | { k: "del"; ids: string[] }
@@ -19,6 +20,7 @@ const dirOf = (p: string) => (p ? parent(p) : "");
 
 /** Per-node trash: one tab per volume that has a trash store; restore, restore elsewhere, delete, empty. */
 export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { node: string; volume: string; onVolume: (v: string) => void; onClose: () => void; onStatus: ReportMessage }) {
+  const { t } = useI18n();
   const [vols, setVols] = useState<TrashVolume[] | null>(null);
   const [err, setErr] = useState("");
   const [sel, setSel] = useState<Set<string>>(new Set());
@@ -84,11 +86,11 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
     setBusy(true);
     try {
       const { results } = await api.trashRestore(node, vol, ids, o);
-      summarise("Restore", results);
+      summarise(t("trash.restore"), results);
       const clash = results.filter((r) => r.conflict).map((r) => r.id);
       if (clash.length) setDlg({ k: "conflict", ids: clash, toDir: o.toDir });
     } catch (e) {
-      onStatus(`Restore failed: ${(e as Error).message}`, "error");
+      onStatus(t("trash.restoreFailed", { error: (e as Error).message }), "error");
     } finally {
       setBusy(false);
       load();
@@ -97,9 +99,9 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
   const del = async (ids: string[]) => {
     setBusy(true);
     try {
-      summarise("Delete permanently", (await api.trashDelete(node, vol, ids)).results);
+      summarise(t("trash.deletePermanently"), (await api.trashDelete(node, vol, ids)).results);
     } catch (e) {
-      onStatus(`Delete failed: ${(e as Error).message}`, "error");
+      onStatus(t("trash.deleteFailed", { error: (e as Error).message }), "error");
     } finally {
       setBusy(false);
       load();
@@ -141,7 +143,7 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
       ref={root}
       className="ed trash over"
       role="dialog"
-      aria-label={`Trash on ${node}`}
+      aria-label={t("trash.aria", { node })}
       tabIndex={-1}
       onKeyDown={(e) => {
         if (dlg || (e.target as HTMLElement).closest("input,select,textarea")) return;
@@ -151,18 +153,18 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
         } else if (e.target === e.currentTarget) listKey(e);
       }}
     >
-      <div className="ed-head" role="group" aria-label="Toolbar">
-        <b>Trash</b>
+      <div className="ed-head" role="group" aria-label={t("trash.toolbarAria")}>
+        <b>{t("trash.title")}</b>
         <span className="muted">{node}</span>
         <span className="ed-spacer" />
-        <Tip label="Refresh the list"><button onClick={load}><Ic.RefreshCw /> Refresh</button></Tip>
-        <Tip label="Close" shortcut="Esc"><button onClick={onClose}><Ic.X /> Close</button></Tip>
+        <Tip label={t("trash.refreshTip")}><button onClick={load}><Ic.RefreshCw /> {t("common.refresh")}</button></Tip>
+        <Tip label={t("common.close")} shortcut="Esc"><button onClick={onClose}><Ic.X /> {t("common.close")}</button></Tip>
       </div>
       {vols && vols.length > 0 && (
         <div
           className="tr-tabs"
           role="tablist"
-          aria-label="Volumes"
+          aria-label={t("trash.volumesAria")}
           onKeyDown={(e) => {
             const at = vols.findIndex((v) => v.volume === current?.volume);
             const next = e.key === "ArrowRight" ? at + 1 : e.key === "ArrowLeft" ? at - 1 : e.key === "Home" ? 0 : e.key === "End" ? vols.length - 1 : null;
@@ -183,30 +185,30 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
         </div>
       )}
       <div className="tr-bar">
-        <Tip label="Restore to the original location" shortcut="Enter"><button disabled={!restorable || busy} onClick={() => void restore(ids)}><Ic.Undo2 /> Restore</button></Tip>
-        <button disabled={!restorable || busy} onClick={() => setDlg({ k: "to", ids })}><Ic.FolderInput /> Restore to...</button>
-        <Tip label="Delete permanently" shortcut="Del"><button disabled={!ids.length || busy} onClick={() => setDlg({ k: "del", ids })}><Ic.CircleX /> Delete permanently</button></Tip>
-        <button disabled={!items.length || busy} onClick={() => setDlg({ k: "empty" })}><Ic.Trash2 /> Empty trash...</button>
-        <span className="muted tr-count">{items.length ? `${items.length} item(s)${current?.truncated ? " (list truncated)" : ""}${ids.length ? `, ${ids.length} selected` : ""}` : ""}</span>
+        <Tip label={t("trash.restoreTip")} shortcut="Enter"><button disabled={!restorable || busy} onClick={() => void restore(ids)}><Ic.Undo2 /> {t("trash.restore")}</button></Tip>
+        <button disabled={!restorable || busy} onClick={() => setDlg({ k: "to", ids })}><Ic.FolderInput /> {t("trash.restoreTo")}</button>
+        <Tip label={t("trash.deletePermanently")} shortcut="Del"><button disabled={!ids.length || busy} onClick={() => setDlg({ k: "del", ids })}><Ic.CircleX /> {t("trash.deletePermanently")}</button></Tip>
+        <button disabled={!items.length || busy} onClick={() => setDlg({ k: "empty" })}><Ic.Trash2 /> {t("trash.emptyTrash")}</button>
+        <span className="muted tr-count">{items.length ? t("trash.count", { count: items.length, truncated: current?.truncated ? t("pr.listTruncated") : "", selected: ids.length ? t("trash.countSelected", { count: ids.length }) : "" }) : ""}</span>
       </div>
       {err && <Message kind="error">{err}</Message>}
       <div className="ed-body tr-body" id={`${uid}-panel`} role="tabpanel" aria-labelledby={`${uid}-tab-${Math.max(0, vols?.findIndex((v) => v.volume === current?.volume) ?? 0)}`}>
-        {!vols && !err && <div className="pad muted">Loading...</div>}
-        {vols && !items.length && <div className="pad muted">{vols.length ? "The trash is empty on this volume." : "Nothing has been trashed on this node."}</div>}
+        {!vols && !err && <div className="pad muted">{t("common.loading")}</div>}
+        {vols && !items.length && <div className="pad muted">{vols.length ? t("trash.emptyVolume") : t("trash.emptyNode")}</div>}
         {items.length > 0 && (
           <table
             className="ft"
             role="grid"
-            aria-label="Trashed items"
+            aria-label={t("trash.itemsAria")}
             aria-multiselectable="true"
             onKeyDown={listKey}
           >
             <thead>
               <tr>
-                <th>Name</th>
-                <th>Original location</th>
-                <th className="mtime">Deleted</th>
-                <th className="size">Size</th>
+                <th>{t("col.name")}</th>
+                <th>{t("trash.colOriginal")}</th>
+                <th className="mtime">{t("trash.colDeleted")}</th>
+                <th className="size">{t("col.size")}</th>
               </tr>
             </thead>
             <tbody>
@@ -222,9 +224,9 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
                   onClick={(e) => click(e, it)} onDoubleClick={() => !it.orphan && void restore([it.id])}>
                   <td className="name">
                     <FileIcon className="ico" type={it.type} />
-                    <span className="visually-hidden">{it.type === "dir" ? "Folder: " : "File: "}</span>
+                    <span className="visually-hidden">{it.type === "dir" ? `${t("col.folder")} ` : `${t("col.file")} `}</span>
                     <span className="nm">{it.name}</span>
-                    {it.orphan && <Tip label="metadata missing: can be deleted but not restored"><span className="pill">orphan</span></Tip>}
+                    {it.orphan && <Tip label={t("trash.orphanTip")}><span className="pill">{t("trash.orphan")}</span></Tip>}
                   </td>
                   <td className="muted tr-loc"><Tip label={it.originalPath} fill><span>{dirOf(it.originalPath) || "-"}</span></Tip></td>
                   <td className="num">{it.deletedAt ? fmtDate(it.deletedAt) : "-"}</td>
@@ -237,9 +239,9 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
       </div>
       {dlg?.k === "del" && (
         <ConfirmDialog
-          title="Delete permanently"
-          message={`Permanently delete ${dlg.ids.length} item(s) from the trash? This cannot be undone.`}
-          action="Delete permanently"
+          title={t("trash.deletePermanently")}
+          message={t("trash.deleteConfirm", { count: dlg.ids.length })}
+          action={t("trash.deletePermanently")}
           danger
           onClose={() => setDlg(null)}
           onConfirm={() => void del(dlg.ids)}
@@ -247,26 +249,26 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
       )}
       {dlg?.k === "empty" && <EmptyDialog volume={vol} count={items.length} onClose={() => setDlg(null)} onRun={(days) => {
         setBusy(true);
-        api.trashEmpty(node, vol, days).then((r) => onStatus(`Emptied ${vol}: ${r.removed} removed${r.failed ? `, ${r.failed} failed` : ""}`), (e: Error) => onStatus(`Empty failed: ${e.message}`, "error")).finally(() => (setBusy(false), load()));
+        api.trashEmpty(node, vol, days).then((r) => onStatus(t("trash.emptied", { volume: vol, removed: r.removed, failed: r.failed ? t("jobs.tallyFailed", { count: r.failed }) : "" })), (e: Error) => onStatus(t("trash.emptyFailed", { error: e.message }), "error")).finally(() => (setBusy(false), load()));
       }} />}
       {dlg?.k === "to" && (
         <NameDialog
-          title={`Restore ${dlg.ids.length} item(s) to...`}
-          label="Folder path on this node"
+          title={t("trash.restoreToTitle", { count: dlg.ids.length })}
+          label={t("trash.folderPathLabel")}
           initial={dirOf(items.find((i) => i.id === dlg.ids[0])?.originalPath ?? "") || "/"}
-          action="Restore"
+          action={t("trash.restore")}
           allowSlash
           onClose={() => setDlg(null)}
           onSubmit={async (to) => void restore(dlg.ids, { toDir: to })}
         />
       )}
       {dlg?.k === "conflict" && (
-        <Modal title="Name already taken" onClose={() => setDlg(null)}>
-          <p className="pad0">{dlg.ids.length} item(s) cannot be restored because something with the same name is already there.</p>
+        <Modal title={t("trash.conflictTitle")} onClose={() => setDlg(null)}>
+          <p className="pad0">{t("trash.conflictMsg", { count: dlg.ids.length })}</p>
           <div className="modal-actions">
-            <button type="button" onClick={() => setDlg(null)}><Ic.SkipForward /> Skip</button>
-            <button type="button" onClick={() => (setDlg(null), void restore(dlg.ids, { conflict: "rename", toDir: dlg.toDir }))}><Ic.CopyPlus /> Keep both</button>
-            <Tip label="The existing item moves to the trash"><button type="submit" onClick={() => (setDlg(null), void restore(dlg.ids, { conflict: "replace", toDir: dlg.toDir }))}><Ic.Replace /> Replace</button></Tip>
+            <button type="button" onClick={() => setDlg(null)}><Ic.SkipForward /> {t("jobs.skip")}</button>
+            <button type="button" onClick={() => (setDlg(null), void restore(dlg.ids, { conflict: "rename", toDir: dlg.toDir }))}><Ic.CopyPlus /> {t("jobs.keepBoth")}</button>
+            <Tip label={t("trash.replaceTip")}><button type="submit" onClick={() => (setDlg(null), void restore(dlg.ids, { conflict: "replace", toDir: dlg.toDir }))}><Ic.Replace /> {t("trash.replace")}</button></Tip>
           </div>
         </Modal>
       )}
@@ -275,19 +277,20 @@ export function TrashBrowser({ node, volume, onVolume, onClose, onStatus }: { no
 }
 
 function EmptyDialog({ volume, count, onRun, onClose }: { volume: string; count: number; onRun: (days?: number) => void; onClose: () => void }) {
+  const { t } = useI18n();
   const [days, setDays] = useState("");
   const n = days.trim() === "" ? undefined : Number(days);
   const valid = n === undefined || (Number.isFinite(n) && n >= 0);
   return (
-    <Modal title={`Empty trash on ${volume}`} onClose={onClose}>
+    <Modal title={t("trash.emptyTitle", { volume })} onClose={onClose}>
       <label>
-        Only items deleted more than this many days ago (blank = everything)
-        <input autoFocus inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} placeholder="e.g. 30" />
+        {t("trash.olderThanDays")}
+        <input autoFocus inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} placeholder={t("trash.daysPlaceholder")} />
       </label>
-      <p className="pad0">{n === undefined ? `All ${count} item(s) will be permanently deleted.` : "Matching items will be permanently deleted."} This cannot be undone.</p>
+      <p className="pad0">{n === undefined ? t("trash.emptyAllWarn", { count }) : t("trash.emptyMatchingWarn")}</p>
       <div className="modal-actions">
-        <button type="button" onClick={onClose}><Ic.X /> Cancel</button>
-        <button type="submit" className="danger" disabled={!valid} onClick={() => (onClose(), onRun(n))}><Ic.Trash2 /> Empty trash</button>
+        <button type="button" onClick={onClose}><Ic.X /> {t("common.cancel")}</button>
+        <button type="submit" className="danger" disabled={!valid} onClick={() => (onClose(), onRun(n))}><Ic.Trash2 /> {t("trash.emptyTrashBtn")}</button>
       </div>
     </Modal>
   );

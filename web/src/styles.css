@@ -1055,10 +1055,12 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
   .side.open,.jobs-panel.open{transform:none;visibility:visible;transition:transform var(--dur) var(--ease)}
   .drawer-back{display:block;position:fixed;left:0;right:0;bottom:0;top:calc(var(--vv-top,0px) + var(--hdr-h,44px));z-index:65;background:var(--overlay-scrim);animation:drawer-fade var(--dur) var(--ease)}
   @keyframes drawer-fade{from{opacity:0}}
-  /* the mark is centred on the full bar (inset 0 + auto margins, the bar padding does not shift it); it hides only if the side buttons would touch it */
+  .site-header__actions .lang-seg--compact{display:none}
+  .side-lang{display:flex;padding:.45rem .7rem .6rem}
+  /* the mark is centred on the full bar (inset 0 + auto margins, the bar padding does not shift it) */
   .hdr-brand{display:flex;align-items:center;justify-content:center;position:absolute;inset-block:0;inset-inline:0;margin:auto;width:20px;height:20px;pointer-events:none}
   .site-header__inner{position:relative}
-  @container hdr (max-width:215px){.hdr-brand{display:none}}
+  @container hdr (max-width:280px){.hdr-brand{display:none}}
   /* a selection brings its actions into the middle of the bar: the mark gives way */
   .site-header__inner:has(.selbar-actions) .hdr-brand{display:none}
 }
@@ -1114,3 +1116,56 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
   .site-header__actions .tip:has(>.utility-btn){display:inline-flex}
   .site-header__actions .utility-btn{width:44px;min-width:44px;padding:0}
 }
+
+/* ---- language switcher & sign-in header ---- */
+.signin-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
+.lang-seg{display:inline-flex;align-items:center;width:fit-content;max-width:100%;margin:0;flex:none;flex-wrap:wrap;gap:2px}
+.lang-seg .tip{flex:0 0 auto;display:inline-flex;min-width:auto;max-width:100%}
+.lang-seg .tip button,.lang-seg button{flex:0 0 auto;width:auto;min-width:44px;padding:.25rem .75rem;white-space:nowrap}
+.lang-seg--compact{flex-wrap:nowrap;gap:.15rem}
+.lang-seg--compact .tip button,.lang-seg--compact button{min-height:30px;padding:.15rem .55rem;font-size:var(--text-xs);line-height:1.4}
+@media(max-width:480px){
+  .lang-seg--compact .tip button,.lang-seg--compact button{min-width:34px!important;min-height:34px!important;padding:.15rem .45rem}
+}
+
+/* ---- app-wide horizontal overflow & wrapping guards ---- */
+html,body,#root,.app,.app-col{overflow-x:clip;min-width:0}
+.fp-bar,.modal,.set-sec,.pv-body,.ed,.tailnet-banner{min-width:0}
+.modal,.set-sec,.pv-body,.fp-noaccess,.empty{overflow-wrap:anywhere;word-break:normal}
+
+/* ---- Thai (html:lang(th)) typography, wrapping, and layout tolerance ---- */
+html:lang(th){
+  --thai-lh:1.6;
+  line-height:var(--thai-lh);
+  letter-spacing:0;
+  word-break:normal;
+  overflow-wrap:anywhere;
+}
+html:lang(th) body{line-height:1.6;letter-spacing:0}
+html:lang(th) :is(h1,h2,h3,h4,th,.kicker,.eyebrow,.field__label,.setting-row__label,.stat-row dt,.dropdown__label,.side h2,.ledger th,.net-badge){
+  text-transform:none;
+  letter-spacing:0;
+  line-height:1.5;
+}
+html:lang(th) :is(button,a.btn-a,.btn,.dropdown__item,.side-view-btn,.phone-tabs button,.theme-seg button){
+  line-height:1.5;
+  padding-block:.22rem;
+  letter-spacing:0;
+}
+html:lang(th) :is(.pill,.net-badge,.badge){
+  line-height:1.5;
+  padding-block:.18rem;
+}
+html:lang(th) :is(input[type=text],input:not([type]),input[type=search],input[type=password],select,textarea,.field__input){
+  line-height:1.55;
+}
+html:lang(th) .fp-bar{height:auto;min-height:74px;padding-block:.3rem}
+html:lang(th) .addr,html:lang(th) .addr-edit,html:lang(th) .addr-in,html:lang(th) .crumbs{height:auto;min-height:26px}
+html:lang(th) .fp-actions{height:auto;min-height:34px;padding-block:.1rem}
+html:lang(th) :is(.pv-head .pv-acts>*,.pv-head .pv-acts button,.pv-head a.btn-a,.pv-head .pv-extra .pv-dockbtn){
+  height:auto;
+  min-height:30px;
+}
+html:lang(th) .site-header__inner{height:auto;min-height:52px;padding-block:.2rem}
+html:lang(th) .modal{line-height:1.6}
+html:lang(th) .asroot-err{line-height:1.45}

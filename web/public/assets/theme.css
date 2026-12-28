@@ -55,7 +55,7 @@
   --header-bg: var(--surface);
   --radius-btn: 6px;
 
-  --font: 'Montserrat', system-ui, -apple-system, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  --font: 'Montserrat', 'Noto Sans Thai', 'Sarabun', 'Leelawadee UI', 'Thonburi', 'Sukhumvit Set', system-ui, -apple-system, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --radius: 8px;

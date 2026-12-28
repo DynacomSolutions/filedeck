@@ -52,6 +52,7 @@ import { CHUNK_ROWS, CHUNK_TILE_ROWS, OVERSCAN_ROWS, OVERSCAN_TILE_ROWS, scrollT
 import { ErrorBoundary } from "./ErrorBoundary";
 import { typeAheadMatch, type TypeAheadState } from "./letterNavigation";
 import { canGoUp, noAccessHome } from "./nodeHome";
+import { useI18n, useT, type MessageKey } from "./i18n";
 import * as Ic from "lucide-react";
 
 // Monaco (several MB) stays in its own chunk, fetched on first edit.
@@ -62,16 +63,16 @@ const DiffViewer = lazy(() => import("./EditorViews").then((m) => ({ default: m.
 const FIRST_WINDOW = 60;
 const selectionEchoKey = (node: string, path: string, sel: string | null | undefined, ns: boolean | undefined, sels: readonly string[] | undefined) =>
   JSON.stringify([node, path, sel ?? null, !!ns, sels ? [...sels].sort() : []]);
-const DOCKS: { dock: Dock; icon: LucideIcon; label: string }[] = [
-  { dock: "left", icon: PanelLeft, label: "Dock side panel left" },
-  { dock: "right", icon: PanelRight, label: "Dock side panel right" },
-  { dock: "top", icon: PanelTop, label: "Dock side panel top" },
-  { dock: "bottom", icon: PanelBottom, label: "Dock side panel bottom" },
+const DOCKS: { dock: Dock; icon: LucideIcon; key: MessageKey }[] = [
+  { dock: "left", icon: PanelLeft, key: "fp.dock.left" },
+  { dock: "right", icon: PanelRight, key: "fp.dock.right" },
+  { dock: "top", icon: PanelTop, key: "fp.dock.top" },
+  { dock: "bottom", icon: PanelBottom, key: "fp.dock.bottom" },
 ];
-const SORTS: { key: SortKey; name: string; ascText: string; descText: string; asc: LucideIcon; desc: LucideIcon }[] = [
-  { key: "name", name: "name", ascText: "A to Z", descText: "Z to A", asc: Ic.ArrowDownAZ, desc: Ic.ArrowUpZA },
-  { key: "mtime", name: "date modified", ascText: "oldest first", descText: "newest first", asc: Ic.CalendarArrowUp, desc: Ic.CalendarArrowDown },
-  { key: "size", name: "size", ascText: "smallest first", descText: "largest first", asc: Ic.ArrowUpNarrowWide, desc: Ic.ArrowDownNarrowWide },
+const SORTS: { key: SortKey; nameKey: MessageKey; ascKey: MessageKey; descKey: MessageKey; asc: LucideIcon; desc: LucideIcon }[] = [
+  { key: "name", nameKey: "fp.sort.name", ascKey: "fp.sort.name.asc", descKey: "fp.sort.name.desc", asc: Ic.ArrowDownAZ, desc: Ic.ArrowUpZA },
+  { key: "mtime", nameKey: "fp.sort.mtime", ascKey: "fp.sort.mtime.asc", descKey: "fp.sort.mtime.desc", asc: Ic.CalendarArrowUp, desc: Ic.CalendarArrowDown },
+  { key: "size", nameKey: "fp.sort.size", ascKey: "fp.sort.size.asc", descKey: "fp.sort.size.desc", asc: Ic.ArrowUpNarrowWide, desc: Ic.ArrowDownNarrowWide },
 ];
 export type { Leaf };
 
@@ -141,17 +142,22 @@ const base = (p: string) => p.slice(p.lastIndexOf("/") + 1) || p;
  * says nothing about size unless the listing is complete.
  */
 function StoreSummary({ entries, complete, buckets }: { entries: Entry[]; complete: boolean; buckets: boolean }) {
-  const t = folderSummary(entries, complete);
-  const n = (k: number, one: string, many: string) => `${k.toLocaleString()} ${k === 1 ? one : many}`;
+  const { t, formatNumber } = useI18n();
+  const s = folderSummary(entries, complete);
   return (
     <div className="muted pad fp-summary" role="note">
-      {buckets ? n(t.folders, "tenant or bucket", "tenants and buckets") : <>{n(t.folders, "folder", "folders")}, {n(t.files, "object", "objects")}</>}
-      {buckets ? (complete ? null : <>. The listing is not complete.</>) : t.bytes !== null ? <>, {fmtSize(t.bytes)} in this folder</> : <>. The listing is not complete, so no total size is shown.</>}
+      {buckets
+        ? (s.folders === 1 ? t("fp.store.tenantOne") : t("fp.store.tenantMany", { count: formatNumber(s.folders) }))
+        : <>{s.folders === 1 ? t("common.folderCountOne") : t("common.folderCount", { count: formatNumber(s.folders) })}, {s.files === 1 ? t("fp.store.objectOne") : t("fp.store.objectMany", { count: formatNumber(s.files) })}</>}
+      {buckets
+        ? (complete ? null : <>{t("fp.store.incomplete")}</>)
+        : s.bytes !== null ? <>{t("fp.store.inFolder", { size: fmtSize(s.bytes) })}</> : <>{t("fp.store.incompleteNoSize")}</>}
     </div>
   );
 }
 
 export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, roots, onSplit, onClose, dragProps, onPopOut, onDock, onPatch, onDiff, onDiffHead, diffMarked, onCompare, peers, others, panelPicked, clearReq, onSelection, onClearOthers, onTogglePanel, onClickSelect, next, onSwitch, onHelp, onTrash, onStatus }: Props) {
+  const { t, formatNumber } = useI18n();
   const { node, path } = leaf;
   // An object store (or a source the account only reads) is browsed, never changed: its change actions are hidden and every route to one says so.
   const { nodes: nodeList } = useNodes();
@@ -160,7 +166,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const frozen = !!viewAs || isFrozen(nodeInfo);
   const isStore = isObjectStore(nodeInfo);
   const frozenNode = (name: string) => !!viewAs || isFrozen(nodeList?.find((n) => n.name === name));
-  const refuse = () => onStatus(viewAs ? "Changes, downloads and previews are disabled while viewing as another account." : readOnlyText(nodeInfo));
+  const refuse = () => onStatus(viewAs ? t("fp.viewAsRefuse") : readOnlyText(nodeInfo));
   const presentation = usePresentation();
   const estimatedFileRowHeight = Math.max(ROW_H, Math.ceil(presentation.fontSize * presentation.lineHeight + 17));
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -409,7 +415,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         setEntries(got);
         setLoading(false);
         setStreaming(false);
-        setErr(r.truncated ? "Listing truncated" : "");
+        setErr(r.truncated ? t("fp.listingTruncated") : "");
         setListFail(null);
         const known = new Set(got.map((e) => e.path));
         const act = cursorRef.current;
@@ -596,23 +602,23 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     }
     try {
       await api.startOp(spec);
-      onStatus(`${label} queued (see Active jobs)`);
+      onStatus(t("sel.queued", { label }));
       return true;
     } catch (e) {
-      onStatus(`${label} failed: ${(e as Error).message}`, "error");
+      onStatus(t("sel.failed", { label, error: (e as Error).message }), "error");
       return false;
     }
   };
   const transferOp = (op: "copy" | "move", items: { node: string; path: string }[], to: string, dir: string) =>
-    queueOp(op === "copy" ? "Copy" : "Move", { op, items: items.map((i) => ({ node: i.node, path: i.path })), dst: { node: to, dir }, conflict: "ask" });
+    queueOp(op === "copy" ? t("common.copy") : t("common.move"), { op, items: items.map((i) => ({ node: i.node, path: i.path })), dst: { node: to, dir }, conflict: "ask" });
   const run = async (label: string, fn: () => Promise<unknown>) => {
     if (frozen) return refuse();
     try {
       onStatus(label + "...");
       await fn();
-      onStatus(label + " done");
+      onStatus(t("fp.opDone", { label }));
     } catch (e) {
-      onStatus(`${label} failed: ${(e as Error).message}`, "error");
+      onStatus(t("sel.failed", { label, error: (e as Error).message }), "error");
     }
     refresh();
   };
@@ -695,14 +701,14 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     if (viewAs) return refuse();
     const refs = combine(picked, extra);
     setClip({ mode, items: refs.map((r) => ({ node: r.node, path: r.path })) });
-    onStatus(`${mode === "cut" ? "Cut" : "Copied"} ${refs.length} item(s) to the file clipboard`);
+    onStatus(t(mode === "cut" ? "sel.cutToClip" : "sel.copiedToClip", { count: refs.length }));
   };
   const paste = async (dir: string) => {
     if (frozen) return refuse();
     const c = getClip();
     if (!c) return;
     const cut = c.mode === "cut";
-    if (cut && c.items.every((i) => i.node === node && parent(i.path) === dir)) return onStatus("Already in this folder");
+    if (cut && c.items.every((i) => i.node === node && parent(i.path) === dir)) return onStatus(t("fp.alreadyInFolder"));
     const ok = await transferOp(cut ? "move" : "copy", c.items, node, dir);
     if (ok && cut) {
       const cur = getClip();
@@ -713,33 +719,37 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   };
   const copyPaths = (paths: string[]) =>
     copyText(paths.join("\n")).then(
-      () => onStatus(`Copied ${paths.length > 1 ? paths.length + " paths" : paths[0]}`),
-      (e: Error) => onStatus(`Copy path failed: ${e.message}`, "error"),
+      () => onStatus(paths.length > 1 ? t("fp.copiedPaths", { count: paths.length }) : t("fp.copiedPath", { path: paths[0] ?? "" })),
+      (e: Error) => onStatus(t("fp.copyPathFailed", { error: e.message }), "error"),
     );
-  const duplicate = (picked: Entry[]) => run("Duplicate", () => api.copy(node, picked.map((x) => x.path), path));
-  const trashEntries = (picked: Entry[], extra: SelRef[] = others) => queueOp("Trash", trashSpec(combine(picked, extra)));
+  const duplicate = (picked: Entry[]) => run(t("fp.duplicate"), () => api.copy(node, picked.map((x) => x.path), path));
+  const trashEntries = (picked: Entry[], extra: SelRef[] = others) => queueOp(t("sel.trash"), trashSpec(combine(picked, extra)));
   const peerLabel = (pr: { node: string; path: string }) => `${pr.node}:${pr.path}`;
   const diffItems = (picked: Entry[], extra: SelRef[] = others): MenuItem[] => {
     if (viewAs) return [];
     const refs = combine(picked, extra);
-    if (refs.length === 2 && refs.every((r) => r.editable)) return [{ label: "Diff the two selected files", onSelect: () => onDiff(refs.map((r) => ({ node: r.node, path: r.path }))) }];
+    if (refs.length === 2 && refs.every((r) => r.editable)) return [{ label: t("fp.diffTwoSelected"), onSelect: () => onDiff(refs.map((r) => ({ node: r.node, path: r.path }))) }];
     const files = picked.filter(canEdit);
-    if (refs.length !== 1 || files.length !== 1) return [{ label: "Diff with...", disabled: true }];
+    if (refs.length !== 1 || files.length !== 1) return [{ label: t("fp.diffWith"), disabled: true }];
     const f = { node, path: files[0]!.path };
     const sub: MenuItem[] = [
-      { label: diffMarked ? "Compare with the marked file" : "Mark for diff (pick the other file next)", onSelect: () => onDiff([f]) },
-      ...peers.filter((pr) => pr.sel && pr.sel !== f.path || pr.sel && pr.node !== node).map((pr): MenuItem => ({ label: `Selected in ${peerLabel(pr)}: ${base(pr.sel!)}`, onSelect: () => onDiff([f, { node: pr.node, path: pr.sel! }]) })),
+      { label: diffMarked ? t("fp.compareWithMarked") : t("fp.markForDiff"), onSelect: () => onDiff([f]) },
+      ...peers.filter((pr) => pr.sel && pr.sel !== f.path || pr.sel && pr.node !== node).map((pr): MenuItem => ({ label: t("fp.selectedInPeer", { peer: peerLabel(pr), name: base(pr.sel!) }), onSelect: () => onDiff([f, { node: pr.node, path: pr.sel! }]) })),
     ];
-    return [{ label: "Diff with...", sub }];
+    return [{ label: t("fp.diffWith"), sub }];
   };
   const cmpCtl = useCompareCtl();
   const cside = cmpCtl?.sideOf(leaf.id) ?? null;
   const compareItems = (): MenuItem[] => {
-    if (cside && cmpCtl) return [{ label: "Exit compare", onSelect: cmpCtl.exit }];
-    if (!peers.length) return [{ label: "Compare with... (open a second panel first)", disabled: true }];
-    return [{ label: "Compare with", sub: peers.map((pr): MenuItem => ({ label: peerLabel(pr), onSelect: () => onCompare(pr.id) })) }];
+    if (cside && cmpCtl) return [{ label: t("fp.exitCompare"), onSelect: cmpCtl.exit }];
+    if (!peers.length) return [{ label: t("fp.compareWithNeedSecond"), disabled: true }];
+    return [{ label: t("fp.compareWith"), sub: peers.map((pr): MenuItem => ({ label: peerLabel(pr), onSelect: () => onCompare(pr.id) })) }];
   };
-  const pasteLabel = clip ? `Paste ${clip.items.length} item(s)${clip.items.some((i) => i.node !== node) ? ` from ${[...new Set(clip.items.map((i) => i.node))].join(", ")}` : ""}` : "Paste";
+  const pasteLabel = clip
+    ? (clip.items.some((i) => i.node !== node)
+      ? t("fp.pasteItemsFrom", { count: clip.items.length, nodes: [...new Set(clip.items.map((i) => i.node))].join(", ") })
+      : t("fp.pasteItems", { count: clip.items.length }))
+    : t("common.paste");
 
   /** a 3D model opens in the side pane's viewer (double-click, Enter, "View 3D"), never as a download in a new tab */
   const viewModel = (en: Entry) => {
@@ -763,7 +773,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     void Promise.all(paths.map((p) => api.vaultForgetPath(node, p)))
       .then((rs) => {
         const n = rs.reduce((a, r) => a + r.removed, 0);
-        onStatus(n ? `Forgot ${n} saved password(s)` : "No saved password here");
+        onStatus(n ? t("fp.forgotPasswords", { count: n }) : t("fp.noSavedPassword"));
       })
       .catch((e: Error) => onStatus(e.message, "error"));
   const startCreate = (dir: string, type: "file" | "folder") => (frozen ? refuse() : dir === path && !cside && !leaf.sr ? setCreating(type) : setModal({ k: "new", dir, type }));
@@ -774,81 +784,81 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       return [
         ...(one && isDirEntry(one)
           ? ([
-              { label: "Open folder", hint: "Enter", onSelect: () => openFile(one) },
-              { label: "Open in new panel", onSelect: () => onOpenPanel(node, one.path) },
+              { label: t("fp.openFolder"), hint: "Enter", onSelect: () => openFile(one) },
+              { label: t("sidebar.openInNewPanel"), onSelect: () => onOpenPanel(node, one.path) },
             ] as MenuItem[])
           : one
-            ? ([{ label: "Show in new panel", onSelect: () => onOpenPanel(node, parent(one.path), one.path) }] as MenuItem[])
+            ? ([{ label: t("fp.showInNewPanel"), onSelect: () => onOpenPanel(node, parent(one.path), one.path) }] as MenuItem[])
             : []),
-        { label: picked.length + extra.length > 1 ? "Copy paths" : "Copy path", onSelect: () => void copyPaths(combine(picked, extra).map((x) => x.path)) },
+        { label: picked.length + extra.length > 1 ? t("fp.copyPaths") : t("sidebar.copyPath"), onSelect: () => void copyPaths(combine(picked, extra).map((x) => x.path)) },
         "sep",
-        { label: "Properties", hint: "Alt+Enter", onSelect: () => openProps() },
+        { label: t("fp.properties"), hint: "Alt+Enter", onSelect: () => openProps() },
       ];
     }
     return [
-      { label: one && isDirEntry(one) ? "Open folder" : "Open", disabled: !one || extra.length > 0, hint: "Enter", onSelect: () => one && openFile(one) },
+      { label: one && isDirEntry(one) ? t("fp.openFolder") : t("common.open"), disabled: !one || extra.length > 0, hint: "Enter", onSelect: () => one && openFile(one) },
       ...(one && isDirEntry(one)
         ? ([
-            { label: "Open in new panel", onSelect: () => onOpenPanel(node, one.path) },
-            { label: isBookmarked(marks, { node, path: one.path }) ? "Remove bookmark" : "Add to bookmarks", onSelect: () => toggleMark({ node, path: one.path }) },
+            { label: t("sidebar.openInNewPanel"), onSelect: () => onOpenPanel(node, one.path) },
+            { label: isBookmarked(marks, { node, path: one.path }) ? t("sidebar.removeBookmark") : t("fp.addToBookmarks"), onSelect: () => toggleMark({ node, path: one.path }) },
           ] as MenuItem[])
         : one
-          ? ([{ label: "Show in new panel", onSelect: () => onOpenPanel(node, parent(one.path), one.path) }] as MenuItem[])
+          ? ([{ label: t("fp.showInNewPanel"), onSelect: () => onOpenPanel(node, parent(one.path), one.path) }] as MenuItem[])
           : []),
-      ...(one && !isDirEntry(one) && isModelName(one.name) ? ([{ label: "View 3D", icon: Ic.Box, onSelect: () => viewModel(one) }] as MenuItem[]) : []),
-      { label: "Preview", disabled: !one || isDirEntry(one), onSelect: showPreview },
-      { label: "Edit", disabled: !one || !canEdit(one), onSelect: () => one && setEditing({ node, path: one.path }) },
+      ...(one && !isDirEntry(one) && isModelName(one.name) ? ([{ label: t("fp.view3d"), icon: Ic.Box, onSelect: () => viewModel(one) }] as MenuItem[]) : []),
+      { label: t("fp.preview"), disabled: !one || isDirEntry(one), onSelect: showPreview },
+      { label: t("common.edit"), mutates: true, disabled: !one || !canEdit(one), onSelect: () => one && setEditing({ node, path: one.path }) },
       ...diffItems(picked, extra),
       "sep",
-      { label: "Cut", hint: "Ctrl+X", onSelect: () => setClipboard("cut", picked, extra) },
-      { label: "Copy", hint: "Ctrl+C", onSelect: () => setClipboard("copy", picked, extra) },
-      { label: "Copy to folder...", onSelect: () => setModal({ k: "transfer", kind: "copy", refs: combine(picked, extra) }) },
-      { label: "Move to folder...", onSelect: () => setModal({ k: "transfer", kind: "move", refs: combine(picked, extra) }) },
-      { label: pasteLabel + (pasteDir !== path ? " into folder" : ""), hint: "Ctrl+V", disabled: !clip, onSelect: () => void paste(pasteDir) },
+      { label: t("common.cut"), mutates: true, hint: "Ctrl+X", onSelect: () => setClipboard("cut", picked, extra) },
+      { label: t("common.copy"), hint: "Ctrl+C", onSelect: () => setClipboard("copy", picked, extra) },
+      { label: t("fp.copyToFolderMenu"), onSelect: () => setModal({ k: "transfer", kind: "copy", refs: combine(picked, extra) }) },
+      { label: t("fp.moveToFolderMenu"), mutates: true, onSelect: () => setModal({ k: "transfer", kind: "move", refs: combine(picked, extra) }) },
+      { label: pasteDir !== path ? t("fp.pasteIntoFolder", { label: pasteLabel }) : pasteLabel, mutates: true, hint: "Ctrl+V", disabled: !clip, onSelect: () => void paste(pasteDir) },
       "sep",
-      ...(one && one.type === "symlink" ? ([{ label: "Edit link target...", onSelect: () => setModal({ k: "link", dir: path, existing: one }) }] as MenuItem[]) : []),
-      { label: "Rename", hint: "F2", disabled: !one || extra.length > 0, onSelect: () => one && setRenaming(one.path) },
-      { label: "Duplicate", disabled: extra.length > 0, onSelect: () => void duplicate(picked) },
-      { label: "Compress...", onSelect: () => { const groups = groupRefs(combine(picked, extra)); if (groups.length) setDialog({ k: "compress", groups }); } },
-      { label: "Extract...", disabled: !(one && one.type === "file" && isArchive(one.name)), onSelect: () => one && setDialog({ k: "extract", node, archive: one.path, defaultDest: path }) },
-      { label: "Forget saved password", disabled: !picked.some((x) => isDirEntry(x) || isArchive(x.name) || /\.pdf$/i.test(x.name)), onSelect: () => forgetPasswords(picked.map((x) => x.path)) },
+      ...(one && one.type === "symlink" ? ([{ label: t("fp.editLinkTargetMenu"), mutates: true, onSelect: () => setModal({ k: "link", dir: path, existing: one }) }] as MenuItem[]) : []),
+      { label: t("common.rename"), mutates: true, hint: "F2", disabled: !one || extra.length > 0, onSelect: () => one && setRenaming(one.path) },
+      { label: t("fp.duplicate"), mutates: true, disabled: extra.length > 0, onSelect: () => void duplicate(picked) },
+      { label: t("sel.compressMenu"), mutates: true, onSelect: () => { const groups = groupRefs(combine(picked, extra)); if (groups.length) setDialog({ k: "compress", groups }); } },
+      { label: t("fp.extractMenu"), mutates: true, disabled: !(one && one.type === "file" && isArchive(one.name)), onSelect: () => one && setDialog({ k: "extract", node, archive: one.path, defaultDest: path }) },
+      { label: t("fp.forgetSavedPassword"), disabled: !picked.some((x) => isDirEntry(x) || isArchive(x.name) || /\.pdf$/i.test(x.name)), onSelect: () => forgetPasswords(picked.map((x) => x.path)) },
       { label: downloadMenuLabel(combine(picked, extra)), onSelect: () => download(picked, extra) },
       "sep",
-      { label: picked.length + extra.length > 1 ? "Copy paths" : "Copy path", onSelect: () => void copyPaths(combine(picked, extra).map((x) => x.path)) },
-      { label: "Move to trash", hint: "Del", danger: true, onSelect: () => void trashEntries(picked, extra) },
-      { label: "Delete permanently...", hint: "Shift+Del", danger: true, onSelect: () => setModal({ k: "del", refs: combine(picked, extra) }) },
+      { label: picked.length + extra.length > 1 ? t("fp.copyPaths") : t("sidebar.copyPath"), onSelect: () => void copyPaths(combine(picked, extra).map((x) => x.path)) },
+      { label: t("fp.moveToTrash"), mutates: true, hint: "Del", danger: true, onSelect: () => void trashEntries(picked, extra) },
+      { label: t("sel.deletePermanentlyMenu"), mutates: true, hint: "Shift+Del", danger: true, onSelect: () => setModal({ k: "del", refs: combine(picked, extra) }) },
       "sep",
-      { label: "Properties", hint: "Alt+Enter", onSelect: () => openProps() },
+      { label: t("fp.properties"), hint: "Alt+Enter", onSelect: () => openProps() },
     ];
   };
   /** Menu for a folder itself: empty space in the listing, or a breadcrumb. */
   const folderItemsAll = (dir: string, here: boolean): MenuItem[] => {
-    const selectAllItem: MenuItem = { label: "Select all", hint: "Ctrl+A", onSelect: () => setSel(new Set(selectAllPaths(visible))) };
+    const selectAllItem: MenuItem = { label: t("fp.selectAll"), hint: "Ctrl+A", onSelect: () => setSel(new Set(selectAllPaths(visible))) };
     if (viewAs) {
       return [
-        ...(here ? [] : ([{ label: "Open", onSelect: () => navigate(node, dir) }, { label: "Open in new panel", onSelect: () => onOpenPanel(node, dir) }] as MenuItem[])),
-        ...(here ? ([selectAllItem, { label: "Refresh", onSelect: refresh }] as MenuItem[]) : []),
+        ...(here ? [] : ([{ label: t("common.open"), onSelect: () => navigate(node, dir) }, { label: t("sidebar.openInNewPanel"), onSelect: () => onOpenPanel(node, dir) }] as MenuItem[])),
+        ...(here ? ([selectAllItem, { label: t("common.refresh"), onSelect: refresh }] as MenuItem[]) : []),
         "sep",
-        { label: "Copy path", onSelect: () => void copyPaths([dir]) },
+        { label: t("sidebar.copyPath"), onSelect: () => void copyPaths([dir]) },
         "sep",
-        { label: "Properties", hint: here ? "Alt+Enter" : undefined, onSelect: () => openProps(dir) },
+        { label: t("fp.properties"), hint: here ? "Alt+Enter" : undefined, onSelect: () => openProps(dir) },
       ];
     }
     return [
-    ...(here ? [] : ([{ label: "Open", onSelect: () => navigate(node, dir) }, { label: "Open in new panel", onSelect: () => onOpenPanel(node, dir) }] as MenuItem[])),
-    { label: isBookmarked(marks, { node, path: dir }) ? "Remove bookmark" : "Add to bookmarks", onSelect: () => toggleMark({ node, path: dir }) },
-    { label: "New file...", onSelect: () => startCreate(dir, "file") },
-    { label: "New folder...", onSelect: () => startCreate(dir, "folder") },
-    { label: "New symbolic link...", onSelect: () => setModal({ k: "link", dir }) },
-    { label: pasteLabel, hint: here ? "Ctrl+V" : undefined, disabled: !clip, onSelect: () => void paste(dir) },
-    ...(here ? ([selectAllItem, { label: "Upload...", onSelect: () => fileInput.current?.click() }, { label: "Upload folder...", onSelect: () => folderInput.current?.click() }, { label: "Refresh", onSelect: refresh }] as MenuItem[]) : []),
+    ...(here ? [] : ([{ label: t("common.open"), onSelect: () => navigate(node, dir) }, { label: t("sidebar.openInNewPanel"), onSelect: () => onOpenPanel(node, dir) }] as MenuItem[])),
+    { label: isBookmarked(marks, { node, path: dir }) ? t("sidebar.removeBookmark") : t("fp.addToBookmarks"), onSelect: () => toggleMark({ node, path: dir }) },
+    { label: t("fp.newFileMenu"), mutates: true, onSelect: () => startCreate(dir, "file") },
+    { label: t("fp.newFolderMenu"), mutates: true, onSelect: () => startCreate(dir, "folder") },
+    { label: t("fp.newSymlinkMenu"), mutates: true, onSelect: () => setModal({ k: "link", dir }) },
+    { label: pasteLabel, mutates: true, hint: here ? "Ctrl+V" : undefined, disabled: !clip, onSelect: () => void paste(dir) },
+    ...(here ? ([selectAllItem, { label: t("fp.uploadMenu"), mutates: true, onSelect: () => fileInput.current?.click() }, { label: t("fp.uploadFolderMenu"), mutates: true, onSelect: () => folderInput.current?.click() }, { label: t("common.refresh"), onSelect: refresh }] as MenuItem[]) : []),
     "sep",
     ...compareItems(),
-    { label: "Copy path", onSelect: () => void copyPaths([dir]) },
-    { label: "Forget saved password", onSelect: () => forgetPasswords([dir]) },
-    { label: "Open trash", onSelect: () => onTrash(node) },
+    { label: t("sidebar.copyPath"), onSelect: () => void copyPaths([dir]) },
+    { label: t("fp.forgetSavedPassword"), onSelect: () => forgetPasswords([dir]) },
+    { label: t("sidebar.openTrash"), mutates: true, onSelect: () => onTrash(node) },
     "sep",
-    { label: "Properties", hint: here ? "Alt+Enter" : undefined, onSelect: () => openProps(dir) },
+    { label: t("fp.properties"), hint: here ? "Alt+Enter" : undefined, onSelect: () => openProps(dir) },
   ];
   };
 
@@ -871,14 +881,14 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     } else if (hasFiles(e)) {
       // Entries are only readable during the event, so take them before awaiting anything.
       const dropped = dropEntries(e.dataTransfer);
-      onStatus("Reading dropped items...");
+      onStatus(t("fp.readingDropped"));
       try {
         const { picked, dirs } = await gatherDrop(dropped);
-        if (!picked.length && !dirs.length) return onStatus("Nothing to upload");
+        if (!picked.length && !dirs.length) return onStatus(t("fp.nothingToUpload"));
         enqueueUpload(node, destDir, picked, dirs);
-        onStatus(`Uploading ${picked.length} file(s)${dirs.length ? ` in ${dirs.length} folder(s)` : ""} (see Active jobs)`);
+        onStatus(dirs.length ? t("fp.uploadingFilesInFolders", { files: picked.length, dirs: dirs.length }) : t("fp.uploadingFiles", { count: picked.length }));
       } catch (err) {
-        onStatus(`Upload failed: ${(err as Error).message}`, "error");
+        onStatus(t("fp.uploadFailed", { error: (err as Error).message }), "error");
       }
     }
   };
@@ -909,32 +919,32 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const paneExtra = (
     <span className="pv-extra">
       {!editing && !gitDiff && (
-        <span className="pv-dock pv-switch" role="group" aria-label="Side panel content">
-          <Tip label={isPreviewableEntry(only) ? "Preview the selected file" : "Select one file to preview it"}>
-            <button type="button" className={"pv-dockbtn" + (!propsOpen ? " on" : "")} aria-pressed={!propsOpen} aria-label="Preview" onClick={showPreview}><Ic.Eye /></button>
+        <span className="pv-dock pv-switch" role="group" aria-label={t("fp.sidePanelContent")}>
+          <Tip label={isPreviewableEntry(only) ? t("fp.previewSelectedTip") : t("fp.selectOneToPreviewTip")}>
+            <button type="button" className={"pv-dockbtn" + (!propsOpen ? " on" : "")} aria-pressed={!propsOpen} aria-label={t("fp.preview")} onClick={showPreview}><Ic.Eye /></button>
           </Tip>
-          <Tip label="Properties of the active item" shortcut="Alt+Enter">
-            <button type="button" className={"pv-dockbtn" + (propsOpen ? " on" : "")} aria-pressed={propsOpen} aria-label="Properties" onClick={() => openProps()}><Ic.Info /></button>
+          <Tip label={t("fp.propertiesActiveTip")} shortcut="Alt+Enter">
+            <button type="button" className={"pv-dockbtn" + (propsOpen ? " on" : "")} aria-pressed={propsOpen} aria-label={t("fp.properties")} onClick={() => openProps()}><Ic.Info /></button>
           </Tip>
         </span>
       )}
       <span className="pv-dock">
         <Dropdown
           id={`pv-dock-${leaf.id}`}
-          label="Side panel position"
+          label={t("fp.sidePanelPosition")}
           iconOnly
           className="pv-dockbtn"
           triggerRef={dockSelectRef}
           value={dock}
-          options={DOCKS.map((d) => ({ value: d.dock, label: d.label.replace("Dock side panel ", "").replace(/^./, (c) => c.toUpperCase()) + (narrow && d.dock === "left" ? " (stacks on top)" : narrow && d.dock === "right" ? " (stacks below)" : ""), Icon: d.icon }))}
+          options={DOCKS.map((d) => ({ value: d.dock, label: t(d.key) + (narrow && d.dock === "left" ? t("fp.dock.stacksTop") : narrow && d.dock === "right" ? t("fp.dock.stacksBelow") : ""), Icon: d.icon }))}
           onChange={(v) => { restoreDockSelectFocus.current = true; setDock(v as Dock); }}
         />
         {!gitDiff && !editing && (
-          <Tip label={propsOpen && !editing ? "Close properties" : "Close preview"}>
+          <Tip label={propsOpen && !editing ? t("fp.closeProperties") : t("fp.closePreview")}>
             <button
               type="button"
               className="pv-dockbtn"
-              aria-label={propsOpen && !editing ? "Close properties" : "Close preview"}
+              aria-label={propsOpen && !editing ? t("fp.closeProperties") : t("fp.closePreview")}
               onClick={closeSide}
             >
               <X />
@@ -953,10 +963,10 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       <div className="pv" role="region" aria-labelledby={paneHeading}>
         <div className="pv-head">
           <h2 id={paneHeading} className="pv-title">
-            <span className="sr-only">Properties of </span>
+            <span className="sr-only">{t("fp.propertiesOf")}</span>
             <Tip label={propsKey} fill><span>{propsKey === "/" ? `${node}:/` : base(propsKey)}</span></Tip>
           </h2>
-          <span className="muted">{propsFor || folderProps ? "Folder" : "Active"}</span>
+          <span className="muted">{propsFor || folderProps ? t("col.folder") : t("fp.active")}</span>
           {paneExtra}
         </div>
         <div className="pv-body pp-body" data-testid="git-branch-diff-scroll">
@@ -966,22 +976,22 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     ) : sel.size > 1 ? (
       <div className="pv" role="region" aria-labelledby={paneHeading}>
         <div className="pv-head">
-          <h2 id={paneHeading} className="pv-title"><span className="sr-only">Properties of </span>{sel.size.toLocaleString()} items</h2>
-          <span className="muted">Selected</span>
+          <h2 id={paneHeading} className="pv-title"><span className="sr-only">{t("fp.propertiesOf")}</span>{t("common.itemCount", { count: formatNumber(sel.size) })}</h2>
+          <span className="muted">{t("fp.selected")}</span>
           {paneExtra}
         </div>
         <div className="pv-body pp-body"><PropertiesMulti entries={selEntries} /></div>
       </div>
     ) : null; // no active item: no side panel at all (no placeholder, no folder fallback)
   const pane = cside ? null : editing ? (
-    <ErrorBoundary what="The editor" resetKeys={[editing.node, editing.path]} onClose={() => setEditing(null)}>
-      <Suspense fallback={<div className="pad muted">Loading editor...</div>}>
+    <ErrorBoundary what={t("fp.errorBoundary.editor")} resetKeys={[editing.node, editing.path]} onClose={() => setEditing(null)}>
+      <Suspense fallback={<div className="pad muted">{t("app.loadingEditor")}</div>}>
         <TextEditor key={editing.node + editing.path} file={editing} inline onClose={() => setEditing(null)} onStatus={onStatus} extra={paneExtra} />
       </Suspense>
     </ErrorBoundary>
   ) : gitDiff ? (
-    <ErrorBoundary what="The diff viewer" resetKeys={[gitDiff.node, gitDiff.path, gitDiff.rev]} onClose={() => setGitDiff(null)}>
-      <Suspense fallback={<div className="pad muted">Loading editor...</div>}>
+    <ErrorBoundary what={t("app.errorBoundary.diff")} resetKeys={[gitDiff.node, gitDiff.path, gitDiff.rev]} onClose={() => setGitDiff(null)}>
+      <Suspense fallback={<div className="pad muted">{t("app.loadingEditor")}</div>}>
         <DiffViewer left={gitDiff} right={{ node: gitDiff.node, path: gitDiff.path }} inPane onClose={() => setGitDiff(null)} onStatus={onStatus} extra={paneExtra} />
       </Suspense>
     </ErrorBoundary>
@@ -992,17 +1002,17 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   ) : emptyOpen ? (
     <div className="pv" role="region" aria-labelledby={paneHeading}>
       <div className="pv-head">
-        <h2 id={paneHeading} className="pv-title">Preview</h2>
+        <h2 id={paneHeading} className="pv-title">{t("fp.preview")}</h2>
         {paneExtra}
       </div>
-      <div className="pv-body pp-empty"><p className="muted pad">Select a file to preview</p></div>
+      <div className="pv-body pp-empty"><p className="muted pad">{t("fp.selectFileToPreview")}</p></div>
     </div>
   ) : null;
   // ---- bookmarks ----
   const marks = useBookmarks();
   const here = { node, path };
   const toggleMark = (l: Loc) => {
-    onStatus(isBookmarked(marks, l) ? `Removed bookmark ${l.node}:${l.path}` : `Bookmarked ${l.node}:${l.path}`);
+    onStatus(t(isBookmarked(marks, l) ? "fp.removedBookmark" : "fp.bookmarked", { target: `${l.node}:${l.path}` }));
     toggleBookmark(l);
   };
 
@@ -1046,7 +1056,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         className="rn-input"
         rows={1}
         spellCheck={false}
-        aria-label={`New name for ${en.name}`}
+        aria-label={t("fp.newNameFor", { name: en.name })}
         defaultValue={en.name}
         style={{ "--rn-w": `${Math.min(Math.max(en.name.length + 3, 12), 80)}ch` } as React.CSSProperties}
         ref={(el) => {
@@ -1080,11 +1090,11 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
             const v = e.currentTarget.value.trim();
             if (v && v !== en.name) {
               const bad = plainNameError(v);
-              if (bad) return onStatus(`Rename failed: ${bad}`, "error"); // stay in the editor so the name can be corrected
+              if (bad) return onStatus(t("fp.renameFailed", { error: bad }), "error"); // stay in the editor so the name can be corrected
             }
             setRenaming(null);
             focusList();
-            if (v && v !== en.name) void run("Rename", () => api.rename(node, en.path, join(parent(en.path), v)));
+            if (v && v !== en.name) void run(t("common.rename"), () => api.rename(node, en.path, join(parent(en.path), v)));
           }
         }}
       />
@@ -1095,10 +1105,10 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     <input
       className="cr-input"
       autoFocus
-      aria-label={creating === "file" ? "Name of the new file" : "Name of the new folder"}
+      aria-label={creating === "file" ? t("fp.newFileNameAria") : t("fp.newFolderNameAria")}
       aria-invalid={!!err || undefined}
       aria-describedby={err ? createErrorId : undefined}
-      placeholder={creating === "file" ? "New file name, Enter to create" : "New folder name, Enter to create"}
+      placeholder={creating === "file" ? t("fp.newFilePlaceholder") : t("fp.newFolderPlaceholder")}
       onClick={(e) => e.stopPropagation()}
       onBlur={() => setCreating(null)}
       onKeyDown={(e) => {
@@ -1112,7 +1122,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         const kind = creating;
         setCreating(null);
         focusList();
-        void run(`Create ${kind}`, () => (kind === "file" ? createFile(node, target) : api.mkdir(node, target))).then(() => scrollTo.current = target);
+        void run(kind === "file" ? t("fp.createFile") : t("fp.createFolder"), () => (kind === "file" ? createFile(node, target) : api.mkdir(node, target))).then(() => scrollTo.current = target);
       }}
     />
   ) : null;
@@ -1125,7 +1135,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   const noAccessStore = !!listFail && (listFail as { status?: number }).status === 403 && !!nodeList && !nodeInfo;
   const parentPath = upOk ? parent(path) : null;
   const showUp = parentPath !== null && upRow !== "hidden";
-  const upLabel = upRow === "up" ? "Up" : "..";
+  const upLabel = upRow === "up" ? t("common.up") : "..";
   const upDrop = {
     onDragOver: (e: React.DragEvent) => parentPath !== null && dragOver(e, UP_DROP),
     onDrop: (e: React.DragEvent) => parentPath !== null && drop(e, parentPath),
@@ -1234,7 +1244,9 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         aria-multiselectable="true"
         aria-busy={loading}
         aria-activedescendant={activeRowId}
-        aria-label={`Files in ${path} on ${node}. Arrow keys select, Enter opens.`}
+        aria-label={t("fp.filesInAria", { path, node })}
+        data-path={path}
+        data-node={node}
         onScroll={onListScroll}
         {...(view !== "grid" ? { "aria-rowcount": visible.length + 1 } : {})}
         onFocus={(e) => {
@@ -1267,7 +1279,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
               // Not an option of the list (it is not a file): Backspace and Alt+Up do the same from the keyboard.
               <div className={"tile up" + (over === UP_DROP ? " drop" : "")} aria-hidden="true" onClick={goUp} {...upDrop}>
                 <div className="tile-img"><span className="tile-ico"><CornerLeftUp /></span></div>
-                <div className="tile-name"><button type="button" className="up-btn" tabIndex={-1} aria-label={`Up one folder to ${parentPath}`}>{upLabel}</button></div>
+                <div className="tile-name"><button type="button" className="up-btn" tabIndex={-1} aria-label={t("fp.upOneFolderTo", { path: parentPath ?? "" })}>{upLabel}</button></div>
               </div>
             )}
             {loading && <SkeletonTiles />}
@@ -1314,7 +1326,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
                 <td role="gridcell" className="name">
                   <div className="fl">
                     <CornerLeftUp className="ico" />
-                    <button type="button" className="up-btn" aria-label={`Up one folder to ${parentPath}`}>{upLabel}</button>
+                    <button type="button" className="up-btn" aria-label={t("fp.upOneFolderTo", { path: parentPath ?? "" })}>{upLabel}</button>
                   </div>
                 </td>
                 {gitCol && <td role="gridcell" />}
@@ -1339,18 +1351,18 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
               const calculating = isDir && sizeJobLive(sizeJobs.get(en.path));
               return (
                 <tr key={en.path} {...itemProps(en, isDir, "", dataFrom + i, "row")} aria-description={
-                  calculating ? "Calculating size" : stored ? sizeAge(stored) : isDir ? "Size unknown" : undefined
+                  calculating ? t("fp.calculatingSize") : stored ? sizeAge(stored) : isDir ? t("col.sizeUnknown") : undefined
                 }>
                   <td role="gridcell" className={"name" + (renaming === en.path ? " renaming" : "")}>
                     <FileIcon className="ico" dir={isDir} type={en.type} locked={!!en.locked} />
                     <span className="visually-hidden">{entryKind(en)}, </span>
-                    {en.locked && <span className="visually-hidden">hidden by policy, </span>}
+                    {en.locked && <span className="visually-hidden">{t("fp.hiddenByPolicyAria")}</span>}
                     {nameEditor(en)}
                     {gitCol && <div className="git-inline">{gitMark(en, isDir)}</div>}
                     {en.type === "symlink" && (
-                      <Tip label={en.broken ? `Broken link: ${en.target ?? ""} does not exist` : `Link to ${en.target ?? ""}`}>
+                      <Tip label={en.broken ? t("fp.brokenLinkTip", { target: en.target ?? "" }) : t("fp.linkToTip", { target: en.target ?? "" })}>
                         <span className={"ln-target" + (en.broken ? " broken" : "")}>
-                          {en.broken && <span className="visually-hidden">Broken link </span>}
+                          {en.broken && <span className="visually-hidden">{t("fp.brokenLinkSr")}</span>}
                           <ArrowRight /> {en.target}
                         </span>
                       </Tip>
@@ -1371,10 +1383,10 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         </table>
         )}
         {/* Shown text only: it is not a row of the list, and the live region below says the same once the list has settled. */}
-        {streaming && <div className="muted pad fp-streaming" aria-hidden="true">Loading entries... {entries.length.toLocaleString()} so far</div>}
-        {!loading && !entries.length && !err && !creating && <div className="muted pad" aria-hidden="true">{frozen ? "Empty folder." : "Empty folder. Drop files here to upload."}</div>}
+        {streaming && <div className="muted pad fp-streaming" aria-hidden="true">{t("fp.loadingEntries", { count: formatNumber(entries.length) })}</div>}
+        {!loading && !entries.length && !err && !creating && <div className="muted pad" aria-hidden="true">{frozen ? t("fp.emptyFolder") : t("fp.emptyFolderDrop")}</div>}
         {isStore && !loading && !streaming && !noAccessStore && (entries.length > 0 || !err) && <StoreSummary entries={entries} complete={!err && !listFail} buckets={path === "/"} />}
-        {entries.length > 0 && !visible.length && <div className="muted pad" aria-hidden="true">No entries match the filter.</div>}
+        {entries.length > 0 && !visible.length && <div className="muted pad" aria-hidden="true">{t("fp.noFilterMatch")}</div>}
       </div>
   );
   // ---- keyboard ----
@@ -1421,7 +1433,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
   }, [entries, visible]); // eslint-disable-line react-hooks/exhaustive-deps
   const toOther = (op: "copy" | "move") => {
     if (frozen && op === "move") return refuse();
-    if (!next) return onStatus("Open a second panel first (split button)");
+    if (!next) return onStatus(t("fp.openSecondPanelFirst"));
     const refs = combine(selEntries);
     if (!refs.length) return;
     void transferOp(op, refs, next.node, next.path);
@@ -1590,24 +1602,24 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     setMenu({ x: r.left, y: r.bottom + 4, items });
   };
   const newItems = (): MenuItem[] => [
-    { label: "New file", hint: "Alt+N", icon: FilePlus, onSelect: () => startCreate(path, "file") },
-    { label: "New folder", hint: "F7", icon: FolderPlus, onSelect: () => startCreate(path, "folder") },
-    { label: "New symbolic link", icon: Link2, onSelect: () => setModal({ k: "link", dir: path }) },
+    { label: t("fp.newFile"), mutates: true, hint: "Alt+N", icon: FilePlus, onSelect: () => startCreate(path, "file") },
+    { label: t("fp.newFolder"), mutates: true, hint: "F7", icon: FolderPlus, onSelect: () => startCreate(path, "folder") },
+    { label: t("fp.newSymlink"), mutates: true, icon: Link2, onSelect: () => setModal({ k: "link", dir: path }) },
     "sep",
-    { label: "Upload files", hint: "Alt+U", icon: Upload, onSelect: () => fileInput.current?.click() },
-    { label: "Upload a folder", icon: FolderUp, onSelect: () => folderInput.current?.click() },
+    { label: t("fp.uploadFiles"), mutates: true, hint: "Alt+U", icon: Upload, onSelect: () => fileInput.current?.click() },
+    { label: t("fp.uploadAFolder"), mutates: true, icon: FolderUp, onSelect: () => folderInput.current?.click() },
   ];
   const viewItems = (): MenuItem[] => [
-    { label: "List view", icon: List, checked: view !== "grid", onSelect: () => (setSettings({ view: "list" }), onPatch({ w: "l" })) },
-    { label: "Thumbnail grid", icon: LayoutGrid, checked: view === "grid", onSelect: () => (setSettings({ view: "grid" }), onPatch({ w: "g" })) },
+    { label: t("fp.listView"), icon: List, checked: view !== "grid", onSelect: () => (setSettings({ view: "list" }), onPatch({ w: "l" })) },
+    { label: t("fp.thumbnailGrid"), icon: LayoutGrid, checked: view === "grid", onSelect: () => (setSettings({ view: "grid" }), onPatch({ w: "g" })) },
     "sep",
     ...SORTS.map((x): MenuItem => {
       const on = sort.key === x.key;
       const Icon = on && !sort.asc ? x.desc : x.asc;
-      return { label: `Sort by ${x.name}${on ? ` (${sort.asc ? x.ascText : x.descText})` : ""}`, icon: Icon, checked: on, onSelect: () => setSort((c) => ({ key: x.key, asc: c.key === x.key ? !c.asc : x.key === "name" })) };
+      return { label: on ? t("fp.sortByDir", { name: t(x.nameKey), dir: t(sort.asc ? x.ascKey : x.descKey) }) : t("fp.sortBy", { name: t(x.nameKey) }), icon: Icon, checked: on, onSelect: () => setSort((c) => ({ key: x.key, asc: c.key === x.key ? !c.asc : x.key === "name" })) };
     }),
     "sep",
-    { label: hidden ? "Hide hidden files" : "Show hidden files", icon: hidden ? EyeOff : Eye, checked: hidden, onSelect: () => setHidden(!hidden) },
+    { label: hidden ? t("fp.hideHiddenFiles") : t("fp.showHiddenFiles"), icon: hidden ? EyeOff : Eye, checked: hidden, onSelect: () => setHidden(!hidden) },
     // The same column chooser as the column header's context menu, for those who cannot right-click.
     ...(view !== "grid" ? (["sep", ...columnMenu()] as MenuItem[]) : []),
   ];
@@ -1617,43 +1629,43 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
     focusPanelList(leaf.id);
   };
   const splitItems = (): MenuItem[] => [
-    { label: "Split right", icon: Columns2, onSelect: () => split("horizontal") },
-    { label: "Split down", icon: Rows2, onSelect: () => split("vertical") },
+    { label: t("fp.splitRight"), icon: Columns2, onSelect: () => split("horizontal") },
+    { label: t("fp.splitDown"), icon: Rows2, onSelect: () => split("vertical") },
   ];
   const moreItems = (): MenuItem[] => {
-    const selectAllItem: MenuItem = { label: "Select all", hint: "Ctrl+A", icon: ListChecks, disabled: !visible.length, onSelect: () => setSel(new Set(selectAllPaths(visible))) };
+    const selectAllItem: MenuItem = { label: t("fp.selectAll"), hint: "Ctrl+A", icon: ListChecks, disabled: !visible.length, onSelect: () => setSel(new Set(selectAllPaths(visible))) };
     if (viewAs) {
       return [
         selectAllItem,
-        { label: selEntries.length > 1 ? "Copy paths" : "Copy path", hint: "Alt+C", icon: Copy, onSelect: () => void copyPaths(selEntries.length ? selEntries.map((x) => x.path) : [path]) },
+        { label: selEntries.length > 1 ? t("fp.copyPaths") : t("sidebar.copyPath"), hint: "Alt+C", icon: Copy, onSelect: () => void copyPaths(selEntries.length ? selEntries.map((x) => x.path) : [path]) },
       ];
     }
     return [
-    { label: pasteLabel, hint: "Ctrl+V", icon: ClipboardPaste, disabled: !clip, onSelect: () => void paste(path) },
+    { label: pasteLabel, mutates: true, hint: "Ctrl+V", icon: ClipboardPaste, disabled: !clip, onSelect: () => void paste(path) },
     selectAllItem,
-    { label: selEntries.length > 1 ? "Copy paths" : "Copy path", hint: "Alt+C", icon: Copy, onSelect: () => void copyPaths(selEntries.length ? selEntries.map((x) => x.path) : [path]) },
+    { label: selEntries.length > 1 ? t("fp.copyPaths") : t("sidebar.copyPath"), hint: "Alt+C", icon: Copy, onSelect: () => void copyPaths(selEntries.length ? selEntries.map((x) => x.path) : [path]) },
     "sep",
-    { label: "Rename", hint: "F2", icon: Pencil, disabled: sel.size !== 1 || others.length > 0, onSelect: () => setRenaming([...sel][0] ?? null) },
-    { label: "Duplicate", icon: CopyPlus, disabled: !selEntries.length || others.length > 0, onSelect: () => void duplicate(selEntries) },
-    { label: "Edit in the editor", hint: "F4", icon: FilePen, disabled: !sole || !canEdit(sole), onSelect: () => sole && setEditing({ node, path: sole.path }) },
+    { label: t("common.rename"), mutates: true, hint: "F2", icon: Pencil, disabled: sel.size !== 1 || others.length > 0, onSelect: () => setRenaming([...sel][0] ?? null) },
+    { label: t("fp.duplicate"), mutates: true, icon: CopyPlus, disabled: !selEntries.length || others.length > 0, onSelect: () => void duplicate(selEntries) },
+    { label: t("fp.editInEditor"), mutates: true, hint: "F4", icon: FilePen, disabled: !sole || !canEdit(sole), onSelect: () => sole && setEditing({ node, path: sole.path }) },
     {
-      label: diffMarked ? "Diff against the marked file" : "Diff files",
-      tip: "Select two files, or mark one then pick another",
+      label: diffMarked ? t("fp.diffAgainstMarked") : t("sel.diffFiles"),
+      tip: t("fp.diffTip"),
       icon: Diff,
       disabled: !combine(selEntries).length || combine(selEntries).length > 2 || !combine(selEntries).every((r) => r.editable),
       onSelect: () => onDiff(combine(selEntries).map((r) => ({ node: r.node, path: r.path }))),
     },
     "sep",
-    { label: "Download", icon: Download, disabled: !anySel, onSelect: () => download(selEntries) },
-    { label: "Compress selection", icon: Archive, disabled: !anySel, onSelect: () => { const groups = groupRefs(combine(selEntries)); if (groups.length) setDialog({ k: "compress", groups }); } },
-    { label: "Extract archive", icon: PackageOpen, disabled: !(sel.size === 1 && !!sole && sole.type === "file" && isArchive(sole.name)), onSelect: () => sole && setDialog({ k: "extract", node, archive: sole.path, defaultDest: path }) },
+    { label: t("common.download"), icon: Download, disabled: !anySel, onSelect: () => download(selEntries) },
+    { label: t("fp.compressSelection"), mutates: true, icon: Archive, disabled: !anySel, onSelect: () => { const groups = groupRefs(combine(selEntries)); if (groups.length) setDialog({ k: "compress", groups }); } },
+    { label: t("fp.extractArchive"), mutates: true, icon: PackageOpen, disabled: !(sel.size === 1 && !!sole && sole.type === "file" && isArchive(sole.name)), onSelect: () => sole && setDialog({ k: "extract", node, archive: sole.path, defaultDest: path }) },
     "sep",
-    { label: "Move to trash", hint: "Del", icon: Trash2, danger: true, disabled: !anySel, onSelect: () => void trashEntries(selEntries) },
-    { label: "Delete permanently", hint: "Shift+Del", icon: CircleX, danger: true, disabled: !anySel, onSelect: () => setModal({ k: "del", refs: combine(selEntries) }) },
-    { label: "Open trash", icon: Trash2, onSelect: () => onTrash(node) },
+    { label: t("fp.moveToTrash"), mutates: true, hint: "Del", icon: Trash2, danger: true, disabled: !anySel, onSelect: () => void trashEntries(selEntries) },
+    { label: t("sel.deletePermanently"), mutates: true, hint: "Shift+Del", icon: CircleX, danger: true, disabled: !anySel, onSelect: () => setModal({ k: "del", refs: combine(selEntries) }) },
+    { label: t("sidebar.openTrash"), mutates: true, icon: Trash2, onSelect: () => onTrash(node) },
     "sep",
-    ...(git?.repo ? ([{ label: "Git worktrees", icon: GitBranch, onSelect: () => showGit() }] as MenuItem[]) : []),
-    { label: panelPicked ? "Remove this panel from the selection" : "Add this panel to the selection", hint: "Alt+P", icon: panelPicked ? Ic.SquareMinus : SquareCheck, onSelect: onTogglePanel },
+    ...(git?.repo ? ([{ label: t("fp.gitWorktrees"), icon: GitBranch, onSelect: () => showGit() }] as MenuItem[]) : []),
+    { label: panelPicked ? t("fp.removePanelSelection") : t("fp.addPanelSelection"), hint: "Alt+P", icon: panelPicked ? Ic.SquareMinus : SquareCheck, onSelect: onTogglePanel },
   ];
   };
   /** Properties in the side panel, on its Git tab. */
@@ -1699,53 +1711,53 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         }}
       >
       <div className="fp-row">
-        <Tip label="Drag to move this panel, or use Alt+Shift+Arrow keys" shortcut="Alt+Shift+Arrows">
+        <Tip label={t("view.dragMoveTip")} shortcut="Alt+Shift+Arrows">
           <div
             className="fp-grip"
             role="button"
             tabIndex={0}
-            aria-label="Move panel: drag, or press Alt+Shift with an arrow key"
+            aria-label={t("view.dragMoveAria")}
             aria-keyshortcuts="Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Alt+Shift+ArrowUp Alt+Shift+ArrowDown"
             {...dragProps}
           ><GripVertical aria-hidden="true" /></div>
         </Tip>
-        <Tip label="Back" shortcut="Alt+Left"><button type="button" className="fp-up" aria-label="Back" disabled={!canBack} onClick={() => histGo(-1)}><ArrowLeft /></button></Tip>
-        <Tip label="Forward" shortcut="Alt+Right"><button type="button" className="fp-up" aria-label="Forward" disabled={!canFwd} onClick={() => histGo(1)}><ArrowRight /></button></Tip>
-        <Tip label="Up one folder" shortcut="Backspace"><button type="button" className="fp-up" aria-label="Up one folder" disabled={!upOk} onClick={() => navigate(node, parent(path))}><ArrowUp /></button></Tip>
-        <AddressBar label={`Breadcrumb for ${panelName}`} node={node} path={path} active={active} hidden={hidden} onGo={goTo} onCrumbMenu={(e, p) => showMenu(e, folderItems(p, false))} />
-        <Tip label="Refresh" shortcut="Alt+R"><button type="button" className="fp-up fp-refresh" aria-label="Refresh" onClick={refresh}><RefreshCw /></button></Tip>
+        <Tip label={t("common.back")} shortcut="Alt+Left"><button type="button" className="fp-up" aria-label={t("common.back")} disabled={!canBack} onClick={() => histGo(-1)}><ArrowLeft /></button></Tip>
+        <Tip label={t("common.forward")} shortcut="Alt+Right"><button type="button" className="fp-up" aria-label={t("common.forward")} disabled={!canFwd} onClick={() => histGo(1)}><ArrowRight /></button></Tip>
+        <Tip label={t("fp.upOneFolder")} shortcut="Backspace"><button type="button" className="fp-up" aria-label={t("fp.upOneFolder")} disabled={!upOk} onClick={() => navigate(node, parent(path))}><ArrowUp /></button></Tip>
+        <AddressBar label={t("fp.breadcrumbFor", { panel: panelName })} node={node} path={path} active={active} hidden={hidden} onGo={goTo} onCrumbMenu={(e, p) => showMenu(e, folderItems(p, false))} />
+        <Tip label={t("common.refresh")} shortcut="Alt+R"><button type="button" className="fp-up fp-refresh" aria-label={t("common.refresh")} onClick={refresh}><RefreshCw /></button></Tip>
         {git?.repo && !leaf.sr && <span className="git-chip"><GitPill s={git.repo.summary} /></span>}
         <div className="fp-actions">
-          <Tip label="Split this panel"><button type="button" aria-label="Split this panel" aria-haspopup="menu" onClick={(e) => menuAt(e, splitItems())}><Columns2 /></button></Tip>
-          {onPopOut && <Tip label="Pop out to new window"><button type="button" aria-label="Pop out to new window" onClick={onPopOut}><ExternalLink /></button></Tip>}
+          <Tip label={t("fp.splitPanel")}><button type="button" aria-label={t("fp.splitPanel")} aria-haspopup="menu" onClick={(e) => menuAt(e, splitItems())}><Columns2 /></button></Tip>
+          {onPopOut && <Tip label={t("view.popOut")}><button type="button" aria-label={t("view.popOut")} onClick={onPopOut}><ExternalLink /></button></Tip>}
           {onClose ? (
-            <Tip label="Close panel"><button type="button" aria-label="Close panel" onClick={() => onClose()}><X /></button></Tip>
+            <Tip label={t("fp.closePanel")}><button type="button" aria-label={t("fp.closePanel")} onClick={() => onClose()}><X /></button></Tip>
           ) : (
             // The only panel cannot be closed: an invisible button of the same size keeps the other controls where they are.
             <button type="button" className="fp-close-ph" aria-hidden="true" tabIndex={-1} disabled><X /></button>
           )}
         </div>
       </div>
-      <div className="fp-tools" role="toolbar" aria-label={`File and folder actions for ${panelName}`}>
-        <div className="fp-tools-main" role="group" aria-label="Folder actions">
-          {!frozen && <Tip label="New: file, folder, link or upload"><button type="button" className="fp-menubtn" aria-label="New" aria-haspopup="menu" onClick={(e) => menuAt(e, newItems())}><FilePlus />{!narrow && <span className="fp-menubtn-l">New</span>}<ChevronDown className="fp-caret" /></button></Tip>}
-          <Tip label="View: list or grid, sort order, hidden files"><button type="button" className="fp-menubtn" aria-label="View" aria-haspopup="menu" onClick={(e) => menuAt(e, viewItems())}>{view === "grid" ? <LayoutGrid /> : <List />}{!narrow && <span className="fp-menubtn-l">View</span>}<ChevronDown className="fp-caret" /></button></Tip>
-          <Tip label="Search under this folder" shortcut="Ctrl+Shift+F"><button type="button" aria-label="Search under this folder" aria-pressed={!!leaf.sr} className={leaf.sr ? "marked" : ""} onClick={() => setSearch(leaf.sr ? undefined : EMPTY_SEARCH)}><Search /></button></Tip>
-          {!viewAs && <Tip label={marked ? "Remove this folder from the bookmarks" : "Bookmark this folder"}><button type="button" aria-label={marked ? "Remove this folder from the bookmarks" : "Bookmark this folder"} aria-pressed={marked} className={marked ? "marked" : ""} onClick={() => toggleMark(here)}><Star fill={marked ? "currentColor" : "none"} /></button></Tip>}
-          <Tip label="More actions"><button type="button" aria-label="More actions" aria-haspopup="menu" onClick={(e) => menuAt(e, withoutChanges(moreItems(), frozen))}><Ellipsis /></button></Tip>
+      <div className="fp-tools" role="toolbar" aria-label={t("fp.actionsFor", { panel: panelName })}>
+        <div className="fp-tools-main" role="group" aria-label={t("fp.folderActions")}>
+          {!frozen && <Tip label={t("fp.newBtnTip")}><button type="button" className="fp-menubtn" aria-label={t("fp.newBtn")} aria-haspopup="menu" onClick={(e) => menuAt(e, newItems())}><FilePlus />{!narrow && <span className="fp-menubtn-l">{t("fp.newBtn")}</span>}<ChevronDown className="fp-caret" /></button></Tip>}
+          <Tip label={t("fp.viewBtnTip")}><button type="button" className="fp-menubtn" aria-label={t("fp.viewBtn")} aria-haspopup="menu" onClick={(e) => menuAt(e, viewItems())}>{view === "grid" ? <LayoutGrid /> : <List />}{!narrow && <span className="fp-menubtn-l">{t("fp.viewBtn")}</span>}<ChevronDown className="fp-caret" /></button></Tip>
+          <Tip label={t("fp.searchUnderFolder")} shortcut="Ctrl+Shift+F"><button type="button" aria-label={t("fp.searchUnderFolder")} aria-pressed={!!leaf.sr} className={leaf.sr ? "marked" : ""} onClick={() => setSearch(leaf.sr ? undefined : EMPTY_SEARCH)}><Search /></button></Tip>
+          {!viewAs && <Tip label={marked ? t("fp.removeFolderBookmark") : t("fp.bookmarkFolder")}><button type="button" aria-label={marked ? t("fp.removeFolderBookmark") : t("fp.bookmarkFolder")} aria-pressed={marked} className={marked ? "marked" : ""} onClick={() => toggleMark(here)}><Star fill={marked ? "currentColor" : "none"} /></button></Tip>}
+          <Tip label={t("fp.moreActions")}><button type="button" aria-label={t("fp.moreActions")} aria-haspopup="menu" onClick={(e) => menuAt(e, withoutChanges(moreItems(), frozen))}><Ellipsis /></button></Tip>
         </div>
-        <div className="fp-tools-side" role="group" aria-label="Side panel">
+        <div className="fp-tools-side" role="group" aria-label={t("fp.sidePanel")}>
           {!viewAs && (
-            <Tip label={canPreview ? "Preview the selected file" : "Preview panel (select a file to fill it)"}>
-              <button type="button" aria-label="Preview in the side panel" aria-pressed={toggles.preview} className={toggles.preview ? "tab-on" : ""} onClick={() => (toggles.preview ? closeSide() : showPreview())}><Eye /></button>
+            <Tip label={canPreview ? t("fp.previewSelectedTip") : t("fp.previewPanelEmptyTip")}>
+              <button type="button" aria-label={t("fp.previewInSidePanel")} aria-pressed={toggles.preview} className={toggles.preview ? "tab-on" : ""} onClick={() => (toggles.preview ? closeSide() : showPreview())}><Eye /></button>
             </Tip>
           )}
-          <Tip label="Properties in the side panel" shortcut="Alt+Enter">
-            <button type="button" aria-label="Properties in the side panel" aria-pressed={toggles.props} className={toggles.props && leaf.pt !== "git" ? "tab-on" : ""} onClick={() => (toggles.props ? closeSide() : openProps())}><Ic.Info /></button>
+          <Tip label={t("fp.propertiesInSidePanel")} shortcut="Alt+Enter">
+            <button type="button" aria-label={t("fp.propertiesInSidePanel")} aria-pressed={toggles.props} className={toggles.props && leaf.pt !== "git" ? "tab-on" : ""} onClick={() => (toggles.props ? closeSide() : openProps())}><Ic.Info /></button>
           </Tip>
           {git?.repo && (
-            <Tip label="Git details in the side panel: branch, changes, worktrees, pull request diff">
-              <button type="button" aria-label="Git details in the side panel" aria-pressed={toggles.props && leaf.pt === "git"} className={toggles.props && leaf.pt === "git" ? "tab-on" : ""} onClick={() => (toggles.props && leaf.pt === "git" ? closeSide() : showGit())}><GitBranch /></button>
+            <Tip label={t("fp.gitDetailsTip")}>
+              <button type="button" aria-label={t("fp.gitDetailsAria")} aria-pressed={toggles.props && leaf.pt === "git"} className={toggles.props && leaf.pt === "git" ? "tab-on" : ""} onClick={() => (toggles.props && leaf.pt === "git" ? closeSide() : showGit())}><GitBranch /></button>
             </Tip>
           )}
         </div>
@@ -1754,14 +1766,14 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
             e.target.value = "";
             if (!files.length) return;
             enqueueUpload(node, path, pickedFromInput(files));
-            onStatus(`Uploading ${files.length} file(s) (see Active jobs)`);
+            onStatus(t("fp.uploadingFiles", { count: files.length }));
           }} />
         <input ref={folderInput} type="file" hidden {...({ webkitdirectory: "", directory: "" } as object)} onChange={(e) => {
             const files = Array.from(e.target.files ?? []);
             e.target.value = "";
             if (!files.length) return;
             enqueueUpload(node, path, pickedFromInput(files));
-            onStatus(`Uploading folder, ${files.length} file(s) (see Active jobs)`);
+            onStatus(t("fp.uploadingFolder", { count: files.length }));
           }} />
       </div>
       </header>
@@ -1772,8 +1784,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
             ref={filterInput}
             autoFocus={filterOpen}
             type="search"
-            placeholder="Filter this folder (Esc to clear)"
-            aria-label="Filter this folder"
+            placeholder={t("fp.filterPlaceholder")}
+            aria-label={t("fp.filterAria")}
             value={filter}
             onChange={(e) => onPatch({ q: e.target.value || undefined })}
             onKeyDown={(e) => {
@@ -1796,15 +1808,15 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       <div className="visually-hidden" role="status" aria-live="polite">{!cside && !leaf.sr ? listSays : ""}</div>
       {noAccessStore && (
         <Message kind="error" className="fp-noaccess">
-          <span>No access. Your account has no access to <bdi>{node}</bdi>. Ask an administrator for it.</span>
+          <span>{t("fp.noAccessNodeBefore")}<bdi>{node}</bdi>{t("fp.noAccessNodeAfter")}</span>
         </Message>
       )}
       {err && !noAccess && !noAccessStore && <Message kind="error" id={createErrorId}>{err}</Message>}
       {noAccess && (
         // outside the list (a grid or listbox holds rows only); the message is the alert, the button is next to it
         <Message kind="error" className="fp-noaccess">
-          <span>You have no access to this folder.</span>
-          <button type="button" className="primary" onClick={() => navigate(node, noAccess)}>Open <bdi>{noAccess}</bdi></button>
+          <span>{t("fp.noAccessFolder")}</span>
+          <button type="button" className="primary" onClick={() => navigate(node, noAccess)}>{t("common.open")} <bdi>{noAccess}</bdi></button>
         </Message>
       )}
       {pane && phone ? (
@@ -1816,24 +1828,24 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         <Group key={dock + (narrow ? "-n" : "")} orientation={horizontal ? "horizontal" : "vertical"} id={`${leaf.id}-pv`} {...(pane ? { defaultLayout: { list: 100 - pvSize, pv: pvSize } } : {})}
           onLayoutChanged={(l) => { const v = l.pv; if (typeof v === "number" && v >= 10 && v <= 90 && Math.abs(v - pvSize) > 0.5) onPatch({ pv: { dock: savedDock, size: v, ...(pvTab ? { tab: pvTab } : {}) } }); }}>
           {first && pane && <Panel id="pv" minSize={narrow ? "40%" : "15%"}>{pane}</Panel>}
-          {first && pane && <Separator className={"sep " + (horizontal ? "horizontal" : "vertical")} aria-label="Resize side panel" />}
+          {first && pane && <Separator className={"sep " + (horizontal ? "horizontal" : "vertical")} aria-label={t("fp.resizeSidePanel")} />}
           <Panel id="list" minSize={narrow ? "30%" : "20%"}>{listing}</Panel>
-          {!first && pane && <Separator className={"sep " + (horizontal ? "horizontal" : "vertical")} aria-label="Resize side panel" />}
+          {!first && pane && <Separator className={"sep " + (horizontal ? "horizontal" : "vertical")} aria-label={t("fp.resizeSidePanel")} />}
           {!first && pane && <Panel id="pv" minSize={narrow ? "40%" : "15%"}>{pane}</Panel>}
         </Group>
       )}
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
       {modal?.k === "new" && (
         <NameDialog
-          title={modal.type === "file" ? "New file" : "New folder"}
-          label="Name"
-          action="Create"
+          title={modal.type === "file" ? t("fp.newFile") : t("fp.newFolder")}
+          label={t("common.name")}
+          action={t("common.create")}
           onClose={() => setModal(null)}
           onSubmit={async (name) => {
             const target = join(modal.dir, name);
             if (modal.type === "file") await createFile(node, target);
             else await api.mkdir(node, target);
-            onStatus(`Created ${target}`);
+            onStatus(t("fp.createdTarget", { target }));
             refresh();
           }}
         />
@@ -1845,7 +1857,7 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
           onSubmit={async (name, target) => {
             const at = modal.existing ? modal.existing.path : join(modal.dir, name);
             await api.symlink(node, at, target, !!modal.existing);
-            onStatus(modal.existing ? `Retargeted ${at}` : `Created link ${at}`);
+            onStatus(modal.existing ? t("fp.retargetedLink", { target: at }) : t("fp.createdLink", { target: at }));
             refresh();
           }}
         />
@@ -1862,12 +1874,12 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
       )}
       {modal?.k === "del" && (
         <ConfirmDialog
-          title="Delete permanently"
-          message={`Permanently delete ${modal.refs.length === 1 ? modal.refs[0]!.name : modal.refs.length + " items"}? This cannot be undone.`}
-          action="Delete permanently"
+          title={t("sel.deletePermanently")}
+          message={modal.refs.length === 1 ? t("sel.deleteOneConfirm", { name: modal.refs[0]!.name }) : t("fp.deleteManySimple", { count: modal.refs.length })}
+          action={t("sel.deletePermanently")}
           danger
           onClose={() => setModal(null)}
-          onConfirm={() => void queueOp("Delete", deleteSpec(modal.refs))}
+          onConfirm={() => void queueOp(t("common.delete"), deleteSpec(modal.refs))}
         />
       )}
       {modal?.k === "download" && (

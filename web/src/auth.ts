@@ -1,6 +1,7 @@
-import { SHARE_EXPIRED } from "./connectionShare";
+import { shareExpiredText } from "./connectionShare";
 import { ownerFromMe, setStorageOwner } from "./accountStorage";
 import { withViewAsInit } from "./viewAs";
+import { t } from "./i18n/index.ts";
 
 /**
  * Sign-in calls to the hub (server/src/auth/routes.ts) and the signed-out signal. With auth off the hub answers
@@ -47,15 +48,15 @@ export function onAccountKnown(fn: (m: Me) => void): void {
 /** `/api/auth/me` answered with an error status (a network failure rejects with a TypeError instead). */
 export class HubAnswerError extends Error {
   constructor(readonly status: number) {
-    super(`/api/auth/me answered ${status}`);
+    super(t("auth.err.hubAnswer", { status }));
   }
 }
 
 export async function me(): Promise<Me | "signed-out"> {
   const r = await fetch("/api/auth/me", { credentials: "same-origin" });
   if (isSignedOut(r)) return "signed-out";
-  if (isTailnetDown(r)) throw new TailnetUnavailableError("Tailscale is not answering");
-  if (!r.ok) throw r.headers.get(SIGNED_OUT) === "share-inactive" ? new ShareInactiveError(SHARE_EXPIRED) : new HubAnswerError(r.status);
+  if (isTailnetDown(r)) throw new TailnetUnavailableError(t("auth.err.tailscaleUnavailable"));
+  if (!r.ok) throw r.headers.get(SIGNED_OUT) === "share-inactive" ? new ShareInactiveError(shareExpiredText()) : new HubAnswerError(r.status);
   const b = (await r.json()) as Partial<Account>;
   const m = whoFrom(b);
   setStorageOwner(ownerFromMe(m));
@@ -121,13 +122,13 @@ export function tailscaleHandoffStartUrl(returnPath: string): string {
 
 /** The line to show for a failed sign-in answer. */
 export async function signInMessage(r: Response): Promise<string> {
-  if (r.status === 401) return "Sign-in failed";
+  if (r.status === 401) return t("auth.err.signInFailed");
   if (r.status === 429) {
     const s = Math.max(1, Number.parseInt(r.headers.get("retry-after") ?? "", 10) || 1);
-    return `Too many attempts. Try again in ${s} ${s === 1 ? "second" : "seconds"}`;
+    return t(s === 1 ? "auth.err.tooManyOne" : "auth.err.tooManyMany", { count: s });
   }
   const b = (await r.json().catch(() => null)) as { error?: unknown } | null;
-  return typeof b?.error === "string" ? b.error : `Sign-in failed (${r.status})`;
+  return typeof b?.error === "string" ? b.error : t("auth.err.signInFailedStatus", { status: r.status });
 }
 
 /** The JSON part of a sign-in POST. Each caller writes its own `fetch` with a literal URL and method, so the request guard's route test can read it. */
@@ -137,7 +138,7 @@ async function reach(send: () => Promise<Response>): Promise<Response> {
   try {
     return await send();
   } catch {
-    throw new SignInError("Cannot reach the server");
+    throw new SignInError(t("auth.err.cannotReach"));
   }
 }
 
@@ -157,8 +158,8 @@ export async function login(name: string, password: string): Promise<Account> {
  */
 export async function loginTailscale(): Promise<Account> {
   const r = await reach(() => fetch("/api/auth/login-tailscale", { method: "POST", ...jsonBody({}) }));
-  if (isTailnetDown(r)) throw new SignInError("Tailscale is not answering. Try again soon.");
-  if (r.status === 503) throw new SignInError("The server is not answering. Try again soon.");
+  if (isTailnetDown(r)) throw new SignInError(t("auth.err.tailscaleTrySoon"));
+  if (r.status === 503) throw new SignInError(t("auth.err.serverTrySoon"));
   return signedIn(r);
 }
 
@@ -205,7 +206,7 @@ export async function startAsRoot(proof: RootProof): Promise<{ asRootUntil: numb
     try {
       reader = await keyReader.load();
     } catch {
-      throw new SignInError("Could not load the key reader. Reload the page.");
+      throw new SignInError(t("auth.err.keyReaderLoad"));
     }
     const { signLogin, toBase64 } = reader;
     const { publicKey, signature } = await signLogin(proof.keyText, proof.passphrase, hubId, proof.name, ch);
@@ -213,14 +214,14 @@ export async function startAsRoot(proof: RootProof): Promise<{ asRootUntil: numb
   }
   if (!r.ok) throw new SignInError(await signInMessage(r));
   const b = (await r.json().catch(() => null)) as { asRootUntil?: unknown; asRootLeftMs?: unknown } | null;
-  if (!b || !finite(b.asRootUntil) || !finite(b.asRootLeftMs)) throw new SignInError("Act as root failed");
+  if (!b || !finite(b.asRootUntil) || !finite(b.asRootLeftMs)) throw new SignInError(t("auth.err.asRootFailed"));
   return { asRootUntil: b.asRootUntil, asRootEndsAt: Date.now() + Math.max(0, b.asRootLeftMs) };
 }
 
 /** Turns act as root off for this session. Throws when the hub does not confirm it. */
 export async function stopAsRoot(): Promise<void> {
   const r = await fetch("/api/auth/as-root", { method: "DELETE", credentials: "same-origin" });
-  if (!r.ok) throw new Error(`stopping act as root failed (${r.status})`);
+  if (!r.ok) throw new Error(t("auth.err.stopAsRootFailed", { status: r.status }));
 }
 
 export async function logout(): Promise<void> {
@@ -265,5 +266,5 @@ export function noteXhr(x: Pick<XMLHttpRequest, "status" | "getResponseHeader">)
 
 export async function endSharedConnection(): Promise<void> {
   const r = await fetch("/api/connections/share-session", { method: "DELETE" });
-  if (!r.ok) throw new SignInError("Could not close the shared connection.");
+  if (!r.ok) throw new SignInError(t("auth.err.closeSharedFailed"));
 }

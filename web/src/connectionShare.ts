@@ -1,4 +1,5 @@
 import { splitWorkspacePath } from "./urlState.ts";
+import { t } from "./i18n/index.ts";
 
 export interface ConnectionCredential {
   token: string;
@@ -116,6 +117,7 @@ export function secureConnection(url: URL): boolean {
 }
 
 export const SHARE_EXPIRED = "This sharing token has expired or been revoked.";
+export const shareExpiredText = (): string => t("share.err.expired");
 
 export function shareConnection(base: string, serverName: string, node?: string): Connection | null {
   const name = node ?? serverName;
@@ -125,7 +127,7 @@ export function shareConnection(base: string, serverName: string, node?: string)
 
 export function encodeConnection(connection: Connection): string {
   const parsed = parseConnection(connection);
-  if (!parsed) throw new Error("Invalid FileDeck connection.");
+  if (!parsed) throw new Error(t("share.err.invalidConnection"));
   const credential = parsed.credential;
   return "filedeck://add?v=" + (credential ? "2" : "1") +
     "&name=" + encodeURIComponent(parsed.name) + "&url=" + encodeURIComponent(parsed.url) +

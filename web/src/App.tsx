@@ -47,6 +47,8 @@ import { connectionPanelFromPath, connectionPanelPath, deviceFromPath, devicePat
 import "./connectionPanel.css";
 import { DisksPanel } from "./DisksPanel";
 import { DISKS_ROUTE, disksUrl, parseDisksRoute, type DisksRoute } from "./disks";
+import { LanguageSwitcher } from "./LanguageSwitcher";
+import { t as translate, useT, type MessageKey } from "./i18n";
 
 const ConnectionPanel = lazy(() => import("./ConnectionPanel").then((m) => ({ default: m.ConnectionPanel })));
 
@@ -226,7 +228,7 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
       if (routeTransition) {
         fromPop.current = true;
         if (restored) restoreRoute(restored);
-        setRoutineStatus(`${back ? "Back" : "Forward"}: view`);
+        setRoutineStatus(translate(back ? "app.backView" : "app.forwardView"));
         return;
       }
       if (owner !== focused) {
@@ -245,7 +247,7 @@ function useUrlHistory(tree: Tree | null, active: string, diff: { left: FileRef;
         const go = (n: Tree): Tree => (n.kind === "leaf" ? (n.id === focused && !n.view ? { ...n, node: target.node, path: target.path, sel: saved?.sel, ns: saved?.ns, sels: saved?.sels, closed: undefined, gitDiff: undefined } : n) : { ...n, children: n.children.map(go) });
         return go(t);
       });
-      setRoutineStatus(`${back ? "Back" : "Forward"}: ${target.node}:${target.path}`);
+      setRoutineStatus(translate(back ? "app.backTarget" : "app.forwardTarget", { target: `${target.node}:${target.path}` }));
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -306,6 +308,7 @@ const subscribeWindowSize = (update: () => void) => {
 const sidebarMax = () => Math.max(SIDEBAR_MIN, Math.floor(window.innerWidth / 2));
 
 function Sidebar({ nodesState, current, onOpen, onTrash, footer, phone, drawer, onCloseDrawer, views, onView, onConnectionPanel }: { nodesState: NodesState; views: { kind: LeafView["kind"]; open: boolean }[]; onView: (kind: LeafView["kind"]) => void; current?: { node: string; path: string }; onOpen: (node: string, path: string, how: How) => void; onTrash: (node: string) => void; footer: React.ReactNode; phone: boolean; drawer: boolean; onCloseDrawer: () => void; onConnectionPanel: (route: ConnectionPanelRoute) => void }) {
+  const t = useT();
   const root = useRef<HTMLElement>(null);
   const [savedWidth, setSavedWidth] = useState<number | null>(() => {
     try {
@@ -342,7 +345,7 @@ function Sidebar({ nodesState, current, onOpen, onTrash, footer, phone, drawer, 
   return (
     <>
     {drawer && <DrawerGuard root={root} onClose={onCloseDrawer} />}
-    <aside ref={root} id="side-drawer" className={"side" + (drawer ? " open" : "")} style={phone ? undefined : { flexBasis: width }} {...(drawer ? { role: "dialog", "aria-label": "Navigation", tabIndex: -1 } : {})}>
+    <aside ref={root} id="side-drawer" className={"side" + (drawer ? " open" : "")} style={phone ? undefined : { flexBasis: width }} {...(drawer ? { role: "dialog", "aria-label": t("app.navigation"), tabIndex: -1 } : {})}>
       <div className="side-brand">
         <span className="brand-name">
           <BrandMark />
@@ -352,13 +355,14 @@ function Sidebar({ nodesState, current, onOpen, onTrash, footer, phone, drawer, 
       <div className="side-scroll">
         <SideTree nodesState={nodesState} current={current} onOpen={onOpen} onTrash={onTrash} onShare={(node) => onConnectionPanel({ kind: "share", node })} />
       </div>
-      <nav className="connection-nav" aria-label="Connections">
-        <button type="button" onClick={() => onConnectionPanel({ kind: "share" })}>Invite a device</button>
-        <button type="button" onClick={() => onConnectionPanel({ kind: "add" })}>Add by <Abbreviation term="QR" /></button>
+      <nav className="connection-nav" aria-label={t("app.connections")}>
+        <button type="button" onClick={() => onConnectionPanel({ kind: "share" })}>{t("app.inviteDevice")}</button>
+        <button type="button" onClick={() => onConnectionPanel({ kind: "add" })}>{t("app.addByQr")} <Abbreviation term="QR" /></button>
       </nav>
-      <nav className="side-views" aria-label="Views">
+      <nav className="side-views" aria-label={t("app.views")}>
         {views.map(({ kind, open }) => {
-          const { title, Icon } = VIEWS[kind];
+          const { titleKey, Icon } = VIEWS[kind];
+          const title = t(titleKey);
           return (
             <button key={kind} type="button" className="side-view-btn" data-view-kind={kind} aria-pressed={open} aria-keyshortcuts={kind === "storage" ? "Alt+S" : undefined} onClick={() => onView(kind)}>
               <Icon size={16} aria-hidden="true" /> <span>{title}</span>
@@ -366,12 +370,15 @@ function Sidebar({ nodesState, current, onOpen, onTrash, footer, phone, drawer, 
           );
         })}
       </nav>
+      <div className="phone-only side-lang">
+        <LanguageSwitcher />
+      </div>
       {footer}
     </aside>
     {!phone && <div
       className="sep side-resize"
       role="separator"
-      aria-label="Resize left panel"
+      aria-label={t("app.resizeLeftPanel")}
       aria-orientation="vertical"
       aria-controls="side-drawer"
       aria-valuemin={SIDEBAR_MIN}
@@ -424,12 +431,14 @@ const loadJobsOpen = (): boolean => {
 };
 
 export function App({ account }: { account?: Account } = {}) {
+  const t = useT();
   const { data: dotRoutes } = useSWRImmutable(needsDotRoute ? "dot-node-routes" : null, supportsDotNodeRoutes);
-  if (needsDotRoute && dotRoutes === undefined) return <div className="pad muted" role="status">Checking server support…</div>;
+  if (needsDotRoute && dotRoutes === undefined) return <div className="pad muted" role="status">{t("app.checkingServer")}</div>;
   return <Workspace account={account} unsupportedDevice={dotRoutes === false} />;
 }
 
 function Workspace({ account, unsupportedDevice }: { account?: Account; unsupportedDevice: boolean }) {
+  const t = useT();
   const initial = unsupportedDevice ? null : initialState;
   const nodesState = useNodes();
   const asRoot = useAsRoot(account);
@@ -557,10 +566,10 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
         setDiffMark(null);
       } else if (diffMark) {
         setDiffMark(null);
-        setRoutineStatus("Diff mark cleared");
+        setRoutineStatus(t("app.diffMarkCleared"));
       } else {
         setDiffMark(f);
-        setStatus(`Marked ${f.path} for diff; select another file and press the diff button`);
+        setStatus(t("app.diffMarked", { path: f.path }));
       }
     }
   };
@@ -730,7 +739,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     if (!la || !lb || a === b) return;
     setCompare({ left: { node: la.node, path: la.path }, right: { node: lb.node, path: lb.path }, opts: DEFAULT_UI, preset: "", lp: a, rp: b, rel: "", hide: [] });
     setPanelSel([]);
-    setRoutineStatus(`Comparing ${la.node}:${la.path} with ${lb.node}:${lb.path}`);
+    setRoutineStatus(t("app.comparing", { a: `${la.node}:${la.path}`, b: `${lb.node}:${lb.path}` }));
   };
   // "Compare panels" lives in the global toolbar and appears once more than one panel is selected: two selected panels compare
   // directly, more offer a menu of pairs.
@@ -752,7 +761,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     if (pairs.length === 1) return startCompare(pairs[0]![0], pairs[0]![1]);
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const label = (pid: string) => { const l = leafOf(pid); return l ? `${l.node}:${l.path}` : pid; };
-    setCmpMenu({ x: r.left, y: r.bottom + 2, items: pairs.map(([a, b]): MenuItem => ({ label: `Compare ${label(a)} with ${label(b)}`, onSelect: () => startCompare(a, b) })) });
+    setCmpMenu({ x: r.left, y: r.bottom + 2, items: pairs.map(([a, b]): MenuItem => ({ label: t("app.comparePair", { a: label(a), b: label(b) }), onSelect: () => startCompare(a, b) })) });
   };
   const patchSizes = (sid: string, sizes: number[]) =>
     setTree((t) => {
@@ -833,15 +842,16 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     update((l) => (l.id === lid ? { kind: "split", id: id(), dir, children: [l, leaf(l.node, l.path)] } : l));
 
   const [dragId, setDragId] = useState<string | null>(null);
+  const zoneLabel = (zone: DropZone) => t(`app.zone.${zone}` as MessageKey);
   const dock = (src: string, target: string, zone: DropZone): boolean => {
     const next = tree ? dockPanel(tree, src, target, zone, id) : null;
     if (!next) {
-      setStatus("Cannot move the panel there", "error");
+      setStatus(t("app.cannotMovePanel"), "error");
       return false;
     }
     setTree(next);
     setActiveId(src);
-    setRoutineStatus(zone === "center" ? "Swapped the two panels" : `Moved panel to the ${zone}`);
+    setRoutineStatus(zone === "center" ? t("app.swappedPanels") : t("app.movedPanel", { zone: zoneLabel(zone) }));
     return true;
   };
   // Panels between browser windows. A drag started here is "pending" until a target window confirms the drop (then the panel leaves this
@@ -876,18 +886,18 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     if (tab.windowId === WINDOW_ID) return;
     const snap = tab.tabSnapshot;
     if (snap.view && tree && leaves(tree).some((l) => l.view?.kind === snap.view!.kind)) {
-      setStatus(`The ${VIEWS[snap.view.kind].title.toLowerCase()} view is already open in this window`);
+      setStatus(t("app.viewAlreadyOpen", { view: t(VIEWS[snap.view.kind].titleKey).toLowerCase() }));
       return;
     }
     const fresh: Leaf = { ...snap, id: id() };
     const next = insertLeaf(tree, fresh, target, zone, id);
     if (!next) {
-      setStatus("Cannot move the panel there", "error");
+      setStatus(t("app.cannotMovePanel"), "error");
       return;
     }
     setTree(next);
     setActiveId(fresh.id);
-    setStatus(`Moved a panel here from another window (${zone === "center" ? "right" : zone})`);
+    setStatus(t("app.movedFromWindow", { zone: zoneLabel(zone === "center" ? "right" : zone) }));
     channel.announce({ type: "tab-transferred", tabId: tab.tabId, sourceWindowId: tab.windowId, targetWindowId: WINDOW_ID });
   };
   /** Open the panel in a new browser window and take it out of this one; a blocked pop-up leaves it here and says so. */
@@ -896,11 +906,11 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     if (!l) return false;
     const w = window.open(tearOffUrl(l, deployment.basePath), "_blank", popupFeatures(at ?? undefined));
     if (!w) {
-      setStatus("The browser blocked the new window. Allow pop-ups for this site, or use Pop out to new window.", "error");
+      setStatus(t("app.popupBlocked"), "error");
       return false;
     }
     removePanel(lid);
-    setStatus("Moved the panel to a new window");
+    setStatus(t("app.movedToNewWindow"));
     return true;
   };
   const ghostCleanup = useRef<(() => void) | null>(null);
@@ -960,64 +970,64 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     setTimeout(() => (document.querySelector<HTMLElement>(`[data-fp="${to.id}"] .fp-scroll`) ?? document.querySelector<HTMLElement>(`[data-fp="${to.id}"]`))?.focus(), 0);
     return true;
   };
-  const render = (t: Tree, total: number): React.ReactNode => {
-    if (t.kind === "leaf" && t.view) {
-      const view = t.view;
+  const render = (node: Tree, total: number): React.ReactNode => {
+    if (node.kind === "leaf" && node.view) {
+      const view = node.view;
       return (
-        <DockSlot id={t.id} dragging={dragId} onDock={dock} onDockTab={dockTab}>
-        <ErrorBoundary what={`The ${VIEWS[view.kind].title.toLowerCase()} view`} onClose={() => closePanelView(t.id)}>
+        <DockSlot id={node.id} dragging={dragId} onDock={dock} onDockTab={dockTab}>
+        <ErrorBoundary what={t("app.errorBoundary.view", { view: t(VIEWS[view.kind].titleKey).toLowerCase() })} onClose={() => closePanelView(node.id)}>
           <ViewPanel
-            leaf={{ ...t, view }}
-            active={t.id === activeId}
-            focusKey={focusReq?.id === t.id ? focusReq.n : 0}
-            onFocus={() => setActiveId(t.id)}
-            onPatch={(next) => patchLeaf(t.id, { view: next })}
-            onOpenFolder={openFromStorage(t.id)}
-            onClose={() => closePanelView(t.id)}
-            onSwitch={(d) => switchPanel(t.id, d)}
-            onDock={onKeyDock(t.id)}
-            dragProps={dragProps(t.id)}
-            onPopOut={count(tree!) > 1 ? () => popOut(t.id) : undefined}
+            leaf={{ ...node, view }}
+            active={node.id === activeId}
+            focusKey={focusReq?.id === node.id ? focusReq.n : 0}
+            onFocus={() => setActiveId(node.id)}
+            onPatch={(next) => patchLeaf(node.id, { view: next })}
+            onOpenFolder={openFromStorage(node.id)}
+            onClose={() => closePanelView(node.id)}
+            onSwitch={(d) => switchPanel(node.id, d)}
+            onDock={onKeyDock(node.id)}
+            dragProps={dragProps(node.id)}
+            onPopOut={count(tree!) > 1 ? () => popOut(node.id) : undefined}
           />
         </ErrorBoundary>
         </DockSlot>
       );
     }
-    if (t.kind === "leaf") {
+    if (node.kind === "leaf") {
       const all = folderLeaves(tree!);
-      const nx = all.length > 1 ? all[(all.findIndex((l) => l.id === t.id) + 1) % all.length] : undefined;
+      const nx = all.length > 1 ? all[(all.findIndex((l) => l.id === node.id) + 1) % all.length] : undefined;
       return (
-        <DockSlot id={t.id} dragging={dragId} onDock={dock} onDockTab={dockTab}>
-        <ErrorBoundary what="This panel" resetKeys={[t.node, t.path]} onClose={total > 1 ? () => update((l) => (l.id === t.id ? null : l)) : undefined}>
+        <DockSlot id={node.id} dragging={dragId} onDock={dock} onDockTab={dockTab}>
+        <ErrorBoundary what={t("app.errorBoundary.thisPanel")} resetKeys={[node.node, node.path]} onClose={total > 1 ? () => update((l) => (l.id === node.id ? null : l)) : undefined}>
         <FilePanel
-          dragProps={dragProps(t.id)}
-          onPopOut={total > 1 ? () => popOut(t.id) : undefined}
-          onDock={onKeyDock(t.id)}
-          leaf={t}
-          active={t.id === activeId}
-          onFocus={() => setActiveId(t.id)}
-          onNavigate={navigate(t.id)}
-          onOpenPanel={(n, p, sel) => openPanel(n, p, sel, t.id)}
-          roots={nodes.find((n) => n.name === t.node)?.roots}
-          onSplit={split(t.id)}
-          onPatch={(p) => patchLeaf(t.id, p)}
-          onClose={total > 1 ? () => update((l) => (l.id === t.id ? null : l)) : null}
+          dragProps={dragProps(node.id)}
+          onPopOut={total > 1 ? () => popOut(node.id) : undefined}
+          onDock={onKeyDock(node.id)}
+          leaf={node}
+          active={node.id === activeId}
+          onFocus={() => setActiveId(node.id)}
+          onNavigate={navigate(node.id)}
+          onOpenPanel={(n, p, sel) => openPanel(n, p, sel, node.id)}
+          roots={nodes.find((n) => n.name === node.node)?.roots}
+          onSplit={split(node.id)}
+          onPatch={(p) => patchLeaf(node.id, p)}
+          onClose={total > 1 ? () => update((l) => (l.id === node.id ? null : l)) : null}
           onDiff={onDiff}
-          onDiffHead={(n, p) => patchLeaf(t.id, { gitDiff: { node: n, path: p, rev: "HEAD" }, edit: undefined, closed: undefined, pv: { dock: "right", size: t.pv?.size ?? 40 } })}
+          onDiffHead={(n, p) => patchLeaf(node.id, { gitDiff: { node: n, path: p, rev: "HEAD" }, edit: undefined, closed: undefined, pv: { dock: "right", size: node.pv?.size ?? 40 } })}
           diffMarked={diffMark !== null}
-          onCompare={(peer) => startCompare(t.id, peer)}
-          others={Object.entries(sels).filter(([k]) => k !== t.id).flatMap(([, v]) => v)}
-          panelPicked={panelSel.includes(t.id)}
+          onCompare={(peer) => startCompare(node.id, peer)}
+          others={Object.entries(sels).filter(([k]) => k !== node.id).flatMap(([, v]) => v)}
+          panelPicked={panelSel.includes(node.id)}
           clearReq={clearReq}
-          onSelection={(refs) => reportSel(t.id, refs)}
-          onClearOthers={() => clearOthers(t.id)}
-          onTogglePanel={() => togglePanel(t.id)}
-          onClickSelect={(kind, still) => clickSelect(t.id, kind, still)}
+          onSelection={(refs) => reportSel(node.id, refs)}
+          onClearOthers={() => clearOthers(node.id)}
+          onTogglePanel={() => togglePanel(node.id)}
+          onClickSelect={(kind, still) => clickSelect(node.id, kind, still)}
           next={nx ? { node: nx.node, path: nx.path, id: nx.id } : null}
-          onSwitch={(d) => switchPanel(t.id, d)}
+          onSwitch={(d) => switchPanel(node.id, d)}
           onHelp={() => setHelp(true)}
-          onTrash={(node) => setTrash({ node, volume: "" })}
-          peers={all.filter((l) => l.id !== t.id).map((l) => ({ id: l.id, node: l.node, path: l.path, sel: l.sel, picked: panelSel.includes(l.id) }))}
+          onTrash={(n) => setTrash({ node: n, volume: "" })}
+          peers={all.filter((l) => l.id !== node.id).map((l) => ({ id: l.id, node: l.node, path: l.path, sel: l.sel, picked: panelSel.includes(l.id) }))}
           onStatus={setStatus}
         />
         </ErrorBoundary>
@@ -1026,19 +1036,19 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
     }
     return (
       <Group
-        key={t.id + ":" + t.children.map((c) => c.id).join(",")}
-        orientation={t.dir}
-        id={t.id}
-        style={{ minWidth: minWorkspaceWidth(t, panelGap) }}
-        defaultLayout={t.sizes && t.sizes.length === t.children.length ? Object.fromEntries(t.children.map((c, i) => [c.id, t.sizes![i]!])) : undefined}
+        key={node.id + ":" + node.children.map((c) => c.id).join(",")}
+        orientation={node.dir}
+        id={node.id}
+        style={{ minWidth: minWorkspaceWidth(node, panelGap) }}
+        defaultLayout={node.sizes && node.sizes.length === node.children.length ? Object.fromEntries(node.children.map((c, i) => [c.id, node.sizes![i]!])) : undefined}
         onLayoutChanged={(l) => {
-          const sizes = t.children.map((c) => l[c.id] ?? 0);
-          if (!t.sizes || sizes.some((x, i) => Math.abs(x - (t.sizes![i] ?? 0)) > 0.5)) patchSizes(t.id, sizes);
+          const sizes = node.children.map((c) => l[c.id] ?? 0);
+          if (!node.sizes || sizes.some((x, i) => Math.abs(x - (node.sizes![i] ?? 0)) > 0.5)) patchSizes(node.id, sizes);
         }}
       >
-        {t.children.flatMap((c, i) => [
-          i > 0 ? <Separator key={c.id + "s"} className={"sep " + t.dir} aria-label={`Resize workspace panels ${i} and ${i + 1}`} /> : null,
-          <Panel key={c.id} id={c.id} minSize={t.dir === "horizontal" ? minWorkspaceWidth(c, panelGap) : "10%"}>
+        {node.children.flatMap((c, i) => [
+          i > 0 ? <Separator key={c.id + "s"} className={"sep " + node.dir} aria-label={t("app.resizeWorkspacePanels", { a: i, b: i + 1 })} /> : null,
+          <Panel key={c.id} id={c.id} minSize={node.dir === "horizontal" ? minWorkspaceWidth(c, panelGap) : "10%"}>
             {render(c, total)}
           </Panel>,
         ])}
@@ -1069,7 +1079,7 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
       <div className="app-col">
       <header className="site-header" ref={headerRef}>
         <div className="site-header__inner">
-          <Tip label="Folders"><button type="button" className="phone-only drawer-btn" data-drawer-toggle aria-label={navOpen ? "Close navigation" : "Open navigation"} aria-controls="side-drawer" aria-expanded={navOpen} onClick={() => setDrawer((d) => (d === "nav" ? null : "nav"))}><Ic.Menu /></button></Tip>
+          <Tip label={t("app.folders")}><button type="button" className="phone-only drawer-btn" data-drawer-toggle aria-label={navOpen ? t("app.closeNavigation") : t("app.openNavigation")} aria-controls="side-drawer" aria-expanded={navOpen} onClick={() => setDrawer((d) => (d === "nav" ? null : "nav"))}><Ic.Menu /></button></Tip>
           <span className="hdr-brand phone-only" aria-hidden="true"><BrandMark /></span>
           {!disks && <SelectionBar
             refs={Object.values(sels).flat()}
@@ -1087,21 +1097,22 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
           {account?.admin && viewAs && <ViewAsBanner target={viewAs} adminName={account.name} onExit={() => switchViewAs(null)} />}
           <div className="site-header__actions">
             {!disks && !viewAs && diffMark && (
-              <Tip label="Clear diff mark">
+              <Tip label={t("app.clearDiffMark")}>
                 <button onClick={() => setDiffMark(null)}>
-                  <Ic.Diff /> <span className="bl diffmark-label">Diff mark: {diffMark.path.slice(diffMark.path.lastIndexOf("/") + 1)}</span> <X />
+                  <Ic.Diff /> <span className="bl diffmark-label">{t("app.diffMark", { name: diffMark.path.slice(diffMark.path.lastIndexOf("/") + 1) })}</span> <X />
                 </button>
               </Tip>
             )}
             {!disks && !viewAs && multiPanel && (
-              <Tip label={isMultiPanel(panelSel) ? `Compare two of the ${panelSel.length} selected panels in place` : "Compare the two panels in place"}>
-                <button aria-label="Compare panels" aria-haspopup={panelSel.length > 2 ? "menu" : undefined} onClick={compareClick}><GitCompareArrows /> <span className="bl">Compare panels</span></button>
+              <Tip label={isMultiPanel(panelSel) ? t("app.comparePanelsMany", { count: panelSel.length }) : t("app.comparePanelsTwo")}>
+                <button aria-label={t("app.comparePanels")} aria-haspopup={panelSel.length > 2 ? "menu" : undefined} onClick={compareClick}><GitCompareArrows /> <span className="bl">{t("app.comparePanels")}</span></button>
               </Tip>
             )}
-            <Tip label="Keyboard shortcuts" shortcut="?"><button type="button" className="utility-direct" onClick={openHelp} aria-label="Keyboard shortcuts"><Keyboard /></button></Tip>
-            <Tip label="Settings"><button type="button" className="utility-direct" aria-label="Settings" aria-pressed={settingsOpen} onClick={toggleSettings}><Ic.Settings /></button></Tip>
-            <Tip label="Utilities">
-              <button type="button" className="utility-btn" aria-label="Utilities" aria-haspopup="menu" aria-expanded={false}
+            <LanguageSwitcher compact />
+            <Tip label={t("app.keyboardShortcuts")} shortcut="?"><button type="button" className="utility-direct" onClick={openHelp} aria-label={t("app.keyboardShortcuts")}><Keyboard /></button></Tip>
+            <Tip label={t("settings.title")}><button type="button" className="utility-direct" aria-label={t("settings.title")} aria-pressed={settingsOpen} onClick={toggleSettings}><Ic.Settings /></button></Tip>
+            <Tip label={t("app.utilities")}>
+              <button type="button" className="utility-btn" aria-label={t("app.utilities")} aria-haspopup="menu" aria-expanded={false}
                 onClick={(event) => setUtilitiesMenu(event.currentTarget.getBoundingClientRect())}><Ic.Ellipsis aria-hidden="true" /></button>
             </Tip>
             <button type="button" ref={disksButton} className="disks-btn hide-phone" aria-pressed={!!disks}
@@ -1109,18 +1120,18 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
                 if (disks) closeDisks();
                 else { closeDrawer(); setDisks({ node: null, state: null }); }
               }}>
-              <Ic.HardDrive aria-hidden="true" /> <span className="bl">Disks</span>
+              <Ic.HardDrive aria-hidden="true" /> <span className="bl">{t("app.disks")}</span>
             </button>
             {account && <AccountMenu account={account} onAsRoot={asRoot.start} onAccounts={account.admin ? openAccounts : undefined} />}
-            <Tip label="Live events">
+            <Tip label={t("app.liveEvents")}>
               <button type="button" className="jobs-btn events-btn hide-phone" data-view-kind="events" aria-pressed={!!eventsLeaf} onClick={() => { if (eventsLeaf) closePanelView(eventsLeaf.id); else openView("events"); }}>
-                <Ic.Radio aria-hidden="true" /> <span className="bl">Live events</span>
+                <Ic.Radio aria-hidden="true" /> <span className="bl">{t("app.liveEvents")}</span>
               </button>
             </Tip>
-            <Tip label="Active jobs">
+            <Tip label={t("app.activeJobs")}>
               <button type="button" className={"jobs-btn" + (jobsInfo.asking ? " attn" : "")} data-drawer-toggle aria-controls="jobs-panel" aria-expanded={jobsShown} onClick={toggleJobs}>
-                <Ic.Activity aria-hidden="true" /> <span className="bl">Active jobs</span>
-                {(jobsInfo.asking || jobsInfo.running > 0) && <><span className="jobs-badge">{jobsInfo.asking ? "!" : jobsInfo.running}</span><span className="sr-only">{jobsInfo.asking ? " needs an answer" : " running"}</span></>}
+                <Ic.Activity aria-hidden="true" /> <span className="bl">{t("app.activeJobs")}</span>
+                {(jobsInfo.asking || jobsInfo.running > 0) && <><span className="jobs-badge">{jobsInfo.asking ? "!" : jobsInfo.running}</span><span className="sr-only">{jobsInfo.asking ? t("app.jobsNeedsAnswer") : t("app.jobsRunning")}</span></>}
               </button>
             </Tip>
           </div>
@@ -1130,19 +1141,19 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
       <div className="app-feedback">
         <Message>{feedback.kind === "status" ? feedback.text : ""}</Message>
         <Message kind={feedback.kind === "warning" ? "warning" : "error"}>{feedback.kind !== "status" ? feedback.text : ""}</Message>
-        {feedback.text && <button type="button" aria-label="Dismiss message" onClick={() => {
+        {feedback.text && <button type="button" aria-label={t("common.dismissMessage")} onClick={() => {
           mainRef.current?.focus({ preventScroll: true });
           setStatus("");
         }}><Ic.X aria-hidden="true" /></button>}
       </div>
       {utilitiesMenu && <ContextMenu x={utilitiesMenu.left} y={utilitiesMenu.bottom + 2} onClose={() => setUtilitiesMenu(null)} items={[
-        { label: "Settings", icon: Ic.Settings, onSelect: openSettings },
-        { label: "Keyboard shortcuts", icon: Keyboard, onSelect: openHelp },
+        { label: t("settings.title"), icon: Ic.Settings, onSelect: openSettings },
+        { label: t("app.keyboardShortcuts"), icon: Keyboard, onSelect: openHelp },
       ]} />}
       {cmpMenu && <ContextMenu x={cmpMenu.x} y={cmpMenu.y} items={cmpMenu.items} onClose={() => setCmpMenu(null)} />}
       <div className="body">
-        <main className="main" ref={mainRef} tabIndex={-1} aria-label={disks ? "Disks workspace" : "File panels"}>
-          <h1 className="visually-hidden">{disks ? "FileDeck" : "Files"}</h1>
+        <main className="main" ref={mainRef} tabIndex={-1} aria-label={disks ? t("app.disksWorkspace") : t("app.filePanels")}>
+          <h1 className="visually-hidden">{disks ? brand.name : t("app.files")}</h1>
           <div className="workspace" inert={settingsOpen || (accountsOpen && account?.admin)}>
           {disks ? (
             <DisksPanel route={disks} base={deployment.basePath} access={asRoot.view.stopping ? "stopping" : asRoot.view.endsAt !== undefined ? "root" : "account"} onFilter={setDisks} onClose={closeDisks}
@@ -1154,38 +1165,38 @@ function Workspace({ account, unsupportedDevice }: { account?: Account; unsuppor
           ) : tree && phone && tree.kind === "split" ? (
             // Phone: panels are not squeezed side by side; one is shown and a strip switches between them.
             <>
-              <nav className="phone-tabs" aria-label="Panels">
+              <nav className="phone-tabs" aria-label={t("app.panels")}>
                 {leaves(tree).map((l, i) => (
                   <button key={l.id} type="button" aria-current={l.id === (activeLeaf?.id ?? activeId)} onClick={() => setActiveId(l.id)}>
-                    {i + 1}. {l.view ? VIEWS[l.view.kind].title : l.path === "/" ? l.node : l.path.slice(l.path.lastIndexOf("/") + 1)}
+                    {i + 1}. {l.view ? t(VIEWS[l.view.kind].titleKey) : l.path === "/" ? l.node : l.path.slice(l.path.lastIndexOf("/") + 1)}
                   </button>
                 ))}
               </nav>
               <div className="phone-leaf" key={activeLeaf?.id}>{render(activeLeaf ?? leaves(tree)[0]!, count(tree))}</div>
             </>
           ) : tree ? render(tree, count(tree)) : <div className="pad muted" role="status">{unsupportedDevice ? DOT_NODE_UNAVAILABLE : initialDevice && nodesState.nodes
-            ? "This device is unavailable to your account."
-            : nodesState.error ? "The node list is unavailable." : "Loading nodes…"}</div>}
+            ? t("app.deviceUnavailable")
+            : nodesState.error ? t("app.nodeListUnavailable") : t("app.loadingNodes")}</div>}
           {phone && cmp && <div className="phone-foot"><Suspense fallback={null}><CompareInfo /></Suspense></div>}
           </div>
           {trash && (
-            <ErrorBoundary what="The trash view" onClose={() => closeView(() => setTrash(null))}>
+            <ErrorBoundary what={t("app.errorBoundary.trash")} onClose={() => closeView(() => setTrash(null))}>
               <Suspense fallback={null}>
                 <TrashBrowser node={trash.node} volume={trash.volume} onVolume={(volume) => setTrash((t) => (t ? { ...t, volume } : t))} onClose={() => closeView(() => setTrash(null))} onStatus={setStatus} />
               </Suspense>
             </ErrorBoundary>
           )}
-          {settingsOpen && <ErrorBoundary what="Settings" onClose={() => closeView(() => setSettingsOpen(false))}><SettingsView theme={theme} onOpenDisks={() => { setSettingsOpen(false); closeDrawer(); setDisks({ node: null, state: null }); }} onClose={() => closeView(() => setSettingsOpen(false))} /></ErrorBoundary>}
+          {settingsOpen && <ErrorBoundary what={t("settings.title")} onClose={() => closeView(() => setSettingsOpen(false))}><SettingsView theme={theme} onOpenDisks={() => { setSettingsOpen(false); closeDrawer(); setDisks({ node: null, state: null }); }} onClose={() => closeView(() => setSettingsOpen(false))} /></ErrorBoundary>}
           {accountsOpen && account?.admin && (
-            <ErrorBoundary what="The Accounts view" onClose={closeAccounts}>
+            <ErrorBoundary what={t("app.errorBoundary.accounts")} onClose={closeAccounts}>
               <Suspense fallback={null}>
                 <AccountsView account={account} onClose={closeAccounts} onViewAs={switchViewAs} />
               </Suspense>
             </ErrorBoundary>
           )}
           {diff && (
-            <ErrorBoundary what="The diff viewer" resetKeys={[diff.left, diff.right]} onClose={() => closeView(() => setDiff(null))}>
-              <Suspense fallback={<div className="ed over"><div className="pad muted">Loading editor...</div></div>}>
+            <ErrorBoundary what={t("app.errorBoundary.diff")} resetKeys={[diff.left, diff.right]} onClose={() => closeView(() => setDiff(null))}>
+              <Suspense fallback={<div className="ed over"><div className="pad muted">{t("app.loadingEditor")}</div></div>}>
                 <DiffViewer overlay left={diff.left} right={diff.right} onClose={() => closeView(() => setDiff(null))} onStatus={setStatus} />
               </Suspense>
             </ErrorBoundary>

@@ -7,6 +7,7 @@ import { FileIcon } from "./FileIcon";
 import { X } from "lucide-react";
 import * as Ic from "lucide-react";
 import { Dropdown } from "./Dropdown";
+import { translate, useI18n } from "./i18n";
 
 interface Props {
   node: string;
@@ -27,6 +28,7 @@ const dirOf = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) :
 
 /** Search results view of a panel: name (substring, glob, regex) and optional content search under the panel's folder. */
 export function SearchView({ node, dir, hidden, form, onForm, onClose, onReveal, onOpen, onStatus }: Props) {
+  const { t, formatNumber } = useI18n();
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [running, setRunning] = useState(false);
   const [scanned, setScanned] = useState(0);
@@ -43,7 +45,7 @@ export function SearchView({ node, dir, hidden, form, onForm, onClose, onReveal,
     const f = formRef.current;
     ac.current?.abort();
     if (!f.q && !f.content && f.types === "all") {
-      setErr("Enter a name pattern, content text, or pick a type.");
+      setErr(translate("sr.enterCriteria"));
       return;
     }
     const ctl = new AbortController();
@@ -62,7 +64,7 @@ export function SearchView({ node, dir, hidden, form, onForm, onClose, onReveal,
       .then((d) => ac.current === ctl && setDone(d))
       .catch((e: Error) => {
         if (ac.current !== ctl) return;
-        if (e.name === "AbortError") setErr("Search cancelled");
+        if (e.name === "AbortError") setErr(translate("sr.cancelled"));
         else setErr(e.message);
       })
       .finally(() => ac.current === ctl && setRunning(false));
@@ -115,59 +117,59 @@ export function SearchView({ node, dir, hidden, form, onForm, onClose, onReveal,
   };
 
   const summary = () => {
-    if (running) return `Searching... ${hits.length} found, ${scanned.toLocaleString()} entries scanned`;
+    if (running) return t("sr.searchingProgress", { found: formatNumber(hits.length), scanned: formatNumber(scanned) });
     if (err) return err;
     if (!done) return "";
-    const bits = [`${hits.length} found`, `${done.scanned.toLocaleString()} entries scanned`];
-    if (form.content) bits.push(`${done.grepped.toLocaleString()} files read${done.skipped ? `, ${done.skipped} skipped (binary, large or unreadable)` : ""}`);
-    if (done.capped) bits.push("stopped at the result or content size limit");
-    if (done.truncated) bits.push("entry limit reached");
-    if (done.depthLimited) bits.push("depth limit reached");
-    if (done.errors) bits.push(`${done.errors} folders unreadable`);
+    const bits = [t("sr.foundCount", { count: formatNumber(hits.length) }), t("sr.entriesScanned", { count: formatNumber(done.scanned) })];
+    if (form.content) bits.push(done.skipped ? t("sr.filesReadSkipped", { count: formatNumber(done.grepped), skipped: formatNumber(done.skipped) }) : t("sr.filesRead", { count: formatNumber(done.grepped) }));
+    if (done.capped) bits.push(t("sr.capped"));
+    if (done.truncated) bits.push(t("sr.truncated"));
+    if (done.depthLimited) bits.push(t("sr.depthLimited"));
+    if (done.errors) bits.push(t("sr.foldersUnreadable", { count: formatNumber(done.errors) }));
     return bits.join(" · ");
   };
 
   return (
     <div className="sr" onKeyDown={onKey}>
-      <form className="sr-form" onSubmit={(e) => (e.preventDefault(), run())} role="search" aria-label={`Search in ${dir}`}>
+      <form className="sr-form" onSubmit={(e) => (e.preventDefault(), run())} role="search" aria-label={t("sr.searchInAria", { dir })}>
         <input
           autoFocus
           type="search"
-          placeholder={form.mode === "glob" ? "Name glob, e.g. *.log" : form.mode === "regex" ? "Name regex" : "Name contains"}
-          aria-label="Name"
+          placeholder={form.mode === "glob" ? t("sr.nameGlobPlaceholder") : form.mode === "regex" ? t("sr.nameRegexPlaceholder") : t("sr.nameContainsPlaceholder")}
+          aria-label={t("col.name")}
           value={form.q}
           onChange={(e) => set({ q: e.target.value })}
         />
-        <Dropdown label="Name match" value={form.mode} onChange={(v) => set({ mode: v as SearchMode })} options={[
-          { value: "name", label: "contains" },
-          { value: "glob", label: "glob" },
-          { value: "regex", label: "regex" },
+        <Dropdown label={t("sr.nameMatch")} value={form.mode} onChange={(v) => set({ mode: v as SearchMode })} options={[
+          { value: "name", label: t("sr.mode.contains") },
+          { value: "glob", label: t("sr.mode.glob") },
+          { value: "regex", label: t("sr.mode.regex") },
         ]} />
-        <Tip label="Match name case-sensitively"><label className="chk"><input type="checkbox" aria-label="Aa, match name case-sensitively" checked={!form.ic} onChange={(e) => set({ ic: !e.target.checked })} /> Aa</label></Tip>
-        <input type="search" placeholder="Text inside files (optional)" aria-label="Content" value={form.content} onChange={(e) => set({ content: e.target.value })} />
-        <Tip label="Treat the content text as a regular expression"><label className="chk"><input type="checkbox" aria-label="regex, content text is a regular expression" checked={form.cre} onChange={(e) => set({ cre: e.target.checked })} /> regex</label></Tip>
-        <Tip label="Match content case-sensitively"><label className="chk"><input type="checkbox" aria-label="Aa, match content case-sensitively" checked={!form.cic} onChange={(e) => set({ cic: !e.target.checked })} /> Aa</label></Tip>
-        <Dropdown label="Type" value={form.types} onChange={(v) => set({ types: v as SearchTypes })} options={[
-          { value: "all", label: "files and folders" },
-          { value: "file", label: "files" },
-          { value: "dir", label: "folders" },
+        <Tip label={t("sr.nameCaseTip")}><label className="chk"><input type="checkbox" aria-label={t("sr.nameCaseAria")} checked={!form.ic} onChange={(e) => set({ ic: !e.target.checked })} /> Aa</label></Tip>
+        <input type="search" placeholder={t("sr.contentPlaceholder")} aria-label={t("sr.contentAria")} value={form.content} onChange={(e) => set({ content: e.target.value })} />
+        <Tip label={t("sr.contentRegexTip")}><label className="chk"><input type="checkbox" aria-label={t("sr.contentRegexAria")} checked={form.cre} onChange={(e) => set({ cre: e.target.checked })} /> regex</label></Tip>
+        <Tip label={t("sr.contentCaseTip")}><label className="chk"><input type="checkbox" aria-label={t("sr.contentCaseAria")} checked={!form.cic} onChange={(e) => set({ cic: !e.target.checked })} /> Aa</label></Tip>
+        <Dropdown label={t("sr.type")} value={form.types} onChange={(v) => set({ types: v as SearchTypes })} options={[
+          { value: "all", label: t("sr.types.all") },
+          { value: "file", label: t("sr.types.file") },
+          { value: "dir", label: t("sr.types.dir") },
         ]} />
         {running ? (
-          <button type="button" onClick={cancel}><Ic.X /> Cancel</button>
+          <button type="button" onClick={cancel}><Ic.X /> {t("common.cancel")}</button>
         ) : (
-          <button type="submit" className="primary"><Ic.Search /> Search</button>
+          <button type="submit" className="primary"><Ic.Search /> {t("common.search")}</button>
         )}
-        <Tip label="Close search" shortcut="Esc"><button type="button" aria-label="Close search" onClick={() => (onForm(EMPTY_SEARCH), onClose())}><X /></button></Tip>
+        <Tip label={t("sr.closeSearch")} shortcut="Esc"><button type="button" aria-label={t("sr.closeSearch")} onClick={() => (onForm(EMPTY_SEARCH), onClose())}><X /></button></Tip>
       </form>
       <div className="sr-sum muted">
-        <Tip label={`${node}:${dir}`}><span>In {dir}</span></Tip> · <span aria-hidden="true">{summary()}</span>
+        <Tip label={`${node}:${dir}`}><span>{t("sr.inDir", { dir })}</span></Tip> · <span aria-hidden="true">{summary()}</span>
         {/* the figures change several times a second while searching: only the start and the outcome are announced */}
-        <span className="sr-only" role="status">{running ? "Searching..." : summary()}</span>
+        <span className="sr-only" role="status">{running ? t("sr.searching") : summary()}</span>
       </div>
       <div className="sr-list fp-scroll" ref={listRef} tabIndex={0}>
         <table className="ft">
           <thead>
-            <tr><th>Name</th><th>Folder</th><th className="size">Size</th><th className="mtime">Modified</th><th><span className="sr-only">Actions</span></th></tr>
+            <tr><th>{t("col.name")}</th><th>{t("sr.colFolder")}</th><th className="size">{t("col.size")}</th><th className="mtime">{t("col.mtime")}</th><th><span className="sr-only">{t("sr.colActionsSr")}</span></th></tr>
           </thead>
           <tbody>
             {running && !hits.length && <SkeletonRows rows={8} search />}
@@ -180,7 +182,7 @@ export function SearchView({ node, dir, hidden, form, onForm, onClose, onReveal,
                     <span className="sr-snip muted">
                       {" "}
                       :{h.l} {h.x}
-                      {h.n && h.n > 1 ? ` (+${h.n - 1} more lines)` : ""}
+                      {h.n && h.n > 1 ? t("sr.moreLines", { count: h.n - 1 }) : ""}
                     </span>
                   )}
                 </td>
@@ -188,14 +190,14 @@ export function SearchView({ node, dir, hidden, form, onForm, onClose, onReveal,
                 <td className="num">{h.t === "dir" ? "" : fmtSize(h.s)}</td>
                 <td className="num">{fmtDate(h.m)}</td>
                 <td className="sr-act">
-                  <Tip label="Show in its folder" shortcut="Enter"><button type="button" onClick={(e) => (e.stopPropagation(), onReveal(h.p))}><Ic.FolderSearch /> Reveal</button></Tip>
-                  <Tip label={h.t === "dir" ? "Open folder" : "Open file (Shift+Enter)"}><button type="button" onClick={(e) => (e.stopPropagation(), onOpen(h.p, h))}><Ic.ExternalLink /> Open</button></Tip>
+                  <Tip label={t("sr.revealTip")} shortcut="Enter"><button type="button" onClick={(e) => (e.stopPropagation(), onReveal(h.p))}><Ic.FolderSearch /> {t("sr.reveal")}</button></Tip>
+                  <Tip label={h.t === "dir" ? t("fp.openFolder") : t("sr.openFileShortcut")}><button type="button" onClick={(e) => (e.stopPropagation(), onOpen(h.p, h))}><Ic.ExternalLink /> {t("common.open")}</button></Tip>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
-        {!running && done && !hits.length && <div className="muted pad">No matches.</div>}
+        {!running && done && !hits.length && <div className="muted pad">{t("sr.noMatches")}</div>}
       </div>
     </div>
   );

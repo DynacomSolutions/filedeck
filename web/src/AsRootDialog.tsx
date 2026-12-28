@@ -3,6 +3,7 @@ import { ShieldAlert, X } from "lucide-react";
 import { Modal } from "./ArchiveDialog";
 import { startAsRoot } from "./auth";
 import { ProofFields, useProofFields } from "./ProofFields";
+import { useT } from "./i18n";
 import "./archive.css";
 
 /**
@@ -11,6 +12,7 @@ import "./archive.css";
  * dropped after each attempt and when the dialog closes; nothing is stored. `onStarted` gets the local end time.
  */
 export function AsRootDialog({ name, onStarted, onClose }: { name: string; onStarted: (endsAt: number) => void; onClose: () => void }) {
+  const t = useT();
   const f = useProofFields();
   const noteId = useId();
   const open = useRef(true);
@@ -25,12 +27,12 @@ export function AsRootDialog({ name, onStarted, onClose }: { name: string; onSta
     if (ok && open.current) close();
   };
   return (
-    <Modal title="Act as root" onClose={close} describedBy={noteId}>
-      <p id={noteId} className="signin-note">Give your password or key again. For 15 minutes, or until you stop it, FileDeck acts as root for you. Without it, you still see the machine-wide views and the cleanup log, where the agent supports them.</p>
-      <ProofFields f={f} groupLabel="Confirm with" focusPassword />
+    <Modal title={t("asRoot.title")} onClose={close} describedBy={noteId}>
+      <p id={noteId} className="signin-note">{t("asRoot.description")}</p>
+      <ProofFields f={f} groupLabel={t("asRoot.confirmWith")} focusPassword />
       <div className="modal-actions">
-        <button type="button" onClick={close}><X aria-hidden="true" /> Cancel</button>
-        <button type="submit" disabled={f.busy} onClick={() => void submit()}><ShieldAlert aria-hidden="true" /> {f.busy ? "Checking..." : "Act as root"}</button>
+        <button type="button" onClick={close}><X aria-hidden="true" /> {t("common.cancel")}</button>
+        <button type="submit" disabled={f.busy} onClick={() => void submit()}><ShieldAlert aria-hidden="true" /> {f.busy ? t("asRoot.checking") : t("asRoot.title")}</button>
       </div>
     </Modal>
   );

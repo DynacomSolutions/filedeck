@@ -1,26 +1,25 @@
 import { useEffect, useState } from "react";
 import { LogOut, RefreshCw } from "lucide-react";
 import { brand } from "./brand";
+import { useI18n } from "./i18n";
 import type { RetryView } from "./tailnetRetry";
 
 type Props = { view: RetryView; onRetry: () => void; onSignOut: () => void };
-
-/** The status line: it changes after a failed try, so a screen reader says it again. */
-const statusText = (v: RetryView) => (v.failures > 0 ? "Tailscale is still not answering, trying again." : "Tailscale is not answering, trying again.");
 
 /**
  * "Try now" (shows "Trying…" while a try is in flight; presses are then ignored, and the button stays focusable so focus
  * does not jump) and "Sign out" (the way to the password form while tailscaled stays down).
  */
 function Actions({ view, onRetry, onSignOut }: Props) {
+  const { t } = useI18n();
   const [leaving, setLeaving] = useState(false);
   return (
     <>
       <button type="button" aria-disabled={view.trying || undefined} onClick={() => !view.trying && onRetry()}>
-        <RefreshCw aria-hidden="true" /> {view.trying ? "Trying…" : "Try now"}
+        <RefreshCw aria-hidden="true" /> {view.trying ? t("tl.trying") : t("tl.tryNow")}
       </button>
       <button type="button" aria-disabled={leaving || undefined} onClick={() => !leaving && (setLeaving(true), onSignOut())}>
-        <LogOut aria-hidden="true" /> Sign out
+        <LogOut aria-hidden="true" /> {t("accountMenu.signOut")}
       </button>
     </>
   );
@@ -32,14 +31,16 @@ function Actions({ view, onRetry, onSignOut }: Props) {
  * growing wait (tailnetRetry.ts).
  */
 export function TailnetWaiting(p: Props) {
+  const { t } = useI18n();
   useEffect(() => {
     document.title = brand.title;
   }, []);
+  const statusText = p.view.failures > 0 ? t("tl.waitStill") : t("tl.waitFirst");
   return (
     <main className="signin">
       <div className="modal signin-form" role="group" aria-labelledby="tailnet-wait-h">
         <h1 id="tailnet-wait-h">{brand.title}</h1>
-        <p className="pad0" role="status">{statusText(p.view)}</p>
+        <p className="pad0" role="status">{statusText}</p>
         <div className="modal-actions">
           <Actions {...p} />
         </div>
@@ -53,9 +54,11 @@ export function TailnetWaiting(p: Props) {
  * state). It goes once `me` answers again.
  */
 export function TailnetBanner(p: Props) {
+  const { t } = useI18n();
+  const statusText = p.view.failures > 0 ? t("tl.waitStill") : t("tl.waitFirst");
   return (
     <div className="tailnet-banner" role="region" aria-label="Tailscale">
-      <p role="status">{statusText(p.view)}</p>
+      <p role="status">{statusText}</p>
       <div className="tailnet-banner-acts">
         <Actions {...p} />
       </div>

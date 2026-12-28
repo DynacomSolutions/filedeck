@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { dragCopies, folderSummary, isFrozen, isObjectStore, keyChanges, opChangesFrozen, readOnlyText, selectionActions, withoutChanges } from "../src/objectStore.ts";
+import { DEFAULT_LOCALE, setLocale, th } from "../src/i18n/index.ts";
 
 const item = (label: string) => ({ label });
 const labels = (l: ReturnType<typeof withoutChanges>) => l.map((i) => (i === "sep" ? "-" : i.label));
@@ -85,4 +86,26 @@ test("a drag out of a read-only node copies by default; elsewhere it moves unles
   assert.equal(dragCopies(false, false, false), false);
   assert.equal(dragCopies(true, false, false), true);
   assert.equal(dragCopies(false, true, false), true);
+});
+
+test("Thai mode keeps Remove bookmark on read-only nodes while mutates: true removes mutating items", () => {
+  try {
+    setLocale("th");
+    const menu = [
+      { label: th["common.open"] },
+      { label: th["fp.removeBookmark"] },
+      { label: th["ctx.rename"], mutates: true },
+      { label: th["ctx.deletePermanently"], mutates: true },
+      { label: th["ctx.properties"] },
+    ];
+    assert.deepEqual(labels(withoutChanges(menu, true)), [
+      th["common.open"],
+      th["fp.removeBookmark"],
+      th["ctx.properties"],
+    ]);
+    assert.equal(readOnlyText({ kind: "source", type: "objectstore" }), th["obj.readOnlyStore"]);
+    assert.equal(readOnlyText({ kind: "source", type: "sftp" }), th["obj.readOnlySource"]);
+  } finally {
+    setLocale(DEFAULT_LOCALE);
+  }
 });

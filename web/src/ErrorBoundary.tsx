@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { errorText, isChunkError, keysChanged } from "./errorText";
+import { t } from "./i18n";
 
 interface Props {
   /** what failed, in words: "FileDeck", "The diff viewer", "This panel" */
@@ -39,12 +40,12 @@ export class ErrorBoundary extends Component<Props, State> {
     const stale = isChunkError(this.state.error);
     return (
       <div className={"pad" + (scope === "root" ? " app-error" : "")} role="alert">
-        <p><b>{what} stopped working.</b> {stale ? "The page may be older than the server. Reload to get the current version." : scope === "root" ? "Reload the page to open FileDeck again." : "Your changes in other views are not affected."}</p>
+        <p><b>{t("errorBoundary.stopped", { what })}</b> {stale ? t("errorBoundary.stale") : scope === "root" ? t("errorBoundary.rootHint") : t("errorBoundary.viewHint")}</p>
         <p className="muted">{errorText(this.state.error)}</p>
         <p>
-          <button type="button" className="primary" onClick={() => window.location.reload()}>Reload</button>
-          {scope === "view" && !stale && <>{" "}<button type="button" onClick={() => this.setState({ error: null, failed: false })}>Try again</button></>}
-          {onClose && <>{" "}<button type="button" onClick={onClose}>Close</button></>}
+          <button type="button" className="primary" onClick={() => window.location.reload()}>{t("common.reload")}</button>
+          {scope === "view" && !stale && <>{" "}<button type="button" onClick={() => this.setState({ error: null, failed: false })}>{t("common.tryAgain")}</button></>}
+          {onClose && <>{" "}<button type="button" onClick={onClose}>{t("common.close")}</button></>}
         </p>
       </div>
     );

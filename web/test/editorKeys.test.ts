@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { isSelectAllKey, selectAllGoesToEditor, selectAllInEditor } from "../src/editorKeys.ts";
+import { enGB } from "../src/i18n/en-GB.ts";
 
 const key = (k: string, m: Partial<{ ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; altKey: boolean }> = {}) => ({ key: k, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...m });
 const target = (hit: boolean) => ({ closest: () => (hit ? {} : null) }) as unknown as Element;
@@ -32,7 +33,8 @@ test("the select-all action focuses the editor then runs Monaco's selectAll", ()
 
 test("the editor toolbar exposes a Select all button wired to the shared action", () => {
   const src = readFileSync(new URL("../src/EditorViews.tsx", import.meta.url), "utf8");
-  assert.match(src, /aria-label="Select all"[^>]*onClick=\{\(\) => selectAllInEditor\(editorRef\.current\)\}/);
+  assert.equal(enGB["ed.selectAll"], "Select all");
+  assert.match(src, /aria-label=\{t\("ed\.selectAll"\)\}[^>]*onClick=\{\(\) => selectAllInEditor\(editorRef\.current\)\}/);
   assert.match(src, /onKeyDown=\{\(e\) => \{[\s\S]*?selectAllGoesToEditor\(e, e\.target as Element\)/);
 });
 

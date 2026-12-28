@@ -1,16 +1,29 @@
+import { t, type MessageKey } from "./i18n/index.ts";
+
 export const DISKS_ROUTE = "/disks";
 
 export type DiskFilter = "red" | "amber";
 export type DiskState = DiskFilter | "green" | "no data";
 export type DisksRoute = { node: string | null; state: DiskFilter | null };
 
+const DISK_STATE_KEYS: Record<DiskState, MessageKey> = {
+  green: "disks.state.green",
+  amber: "disks.state.amber",
+  red: "disks.state.red",
+  "no data": "disks.state.noData",
+};
+
 /** Approved disk state labels (D2): shared by Disks, Disk pressure and the sidebar. */
 export const DISK_STATE_LABELS: Record<DiskState, string> = {
-  green: "OK",
-  amber: "Low space",
-  red: "Critical",
-  "no data": "No history",
+  get green() { return t(DISK_STATE_KEYS.green); },
+  get amber() { return t(DISK_STATE_KEYS.amber); },
+  get red() { return t(DISK_STATE_KEYS.red); },
+  get "no data"() { return t(DISK_STATE_KEYS["no data"]); },
 };
+
+export function diskStateLabel(state: DiskState): string {
+  return t(DISK_STATE_KEYS[state]);
+}
 
 export interface DiskOverview {
   at: number;
@@ -128,9 +141,9 @@ export function diskPercent(percent: number | null): { label: string; width: num
 /** A fixed message for a failed overview request. Server text and paths never reach the page. */
 export function diskErrorMessage(error: unknown): string {
   const status = typeof error === "object" && error !== null && "status" in error ? (error as { status: unknown }).status : null;
-  if (status === 403) return "You do not have access to the disk overview.";
-  if (status === 503 || status === 413 || status === 502 || status === 504 || status === 429) return "Disk overview is not ready. Try again in a moment.";
-  return "Disk overview unavailable.";
+  if (status === 403) return t("disks.err.forbidden");
+  if (status === 503 || status === 413 || status === 502 || status === 504 || status === 429) return t("disks.err.notReady");
+  return t("disks.err.unavailable");
 }
 
 export function retryDiskRequest(error: unknown): boolean {

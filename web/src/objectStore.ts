@@ -1,5 +1,6 @@
 import type { MenuItem } from "./ContextMenu";
 import type { Entry, NodeInfo } from "./api";
+import { t } from "./i18n/index.ts";
 
 /** The source type the hub gives an object store (S3 API, many buckets, read only). */
 export const OBJECT_STORE = "objectstore";
@@ -12,7 +13,7 @@ export const isFrozen = (n: Pick<NodeInfo, "readOnly" | "kind" | "type"> | undef
 export const READ_ONLY_TEXT = "This object store is read only";
 
 /** What a read-only panel does with a change it is asked for (a key, a drop): it says so and does nothing. */
-export const readOnlyText = (n: Pick<NodeInfo, "kind" | "type"> | undefined) => (isObjectStore(n) ? READ_ONLY_TEXT : "This source is read only for you");
+export const readOnlyText = (n: Pick<NodeInfo, "kind" | "type"> | undefined) => (isObjectStore(n) ? t("obj.readOnlyStore") : t("obj.readOnlySource"));
 
 /**
  * Menu entries (by label) that write into a read-only node or remove from it: Cut, Move, Paste, Rename, Duplicate, Compress, Extract, Edit,
@@ -23,7 +24,7 @@ const CHANGING = /^(Cut|Move to folder|Move to|Paste|Rename|Duplicate|Compress|E
 /** The menu without the entries that change things; separators that end up first, last or doubled go too. */
 export function withoutChanges(items: MenuItem[], frozen: boolean): MenuItem[] {
   if (!frozen) return items;
-  const kept = items.filter((i) => i === "sep" || !CHANGING.test(i.label));
+  const kept = items.filter((i) => i === "sep" || (!i.mutates && !CHANGING.test(i.label)));
   const out: MenuItem[] = [];
   for (const i of kept) {
     if (i === "sep" && (out.length === 0 || out[out.length - 1] === "sep")) continue;

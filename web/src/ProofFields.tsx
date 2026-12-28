@@ -1,6 +1,7 @@
 import { Message } from "./Message";
 import { useEffect, useId, useRef, useState } from "react";
 import { attemptFailure, MAX_KEY_FILE, METHODS, missingProof, keyFileError, sentence, type Method, type ProofField } from "./proofFields";
+import { t, useT } from "./i18n";
 
 /** What an attempt sends on: the password, or the key file text and its passphrase (only for a protected key). */
 export type Proof = { password: string } | { keyText: string; passphrase?: string };
@@ -73,7 +74,7 @@ export function useProofFields<F extends string = never>() {
     setKeyEncrypted(false);
     setPassphrase("");
     if (!file) return;
-    if (file.size > MAX_KEY_FILE) return fail("Not an OpenSSH private key", "key");
+    if (file.size > MAX_KEY_FILE) return fail(t("proof.notOpenSshKey"), "key");
     try {
       const [text, { parsePrivateKey }] = await Promise.all([file.text(), import("./sshkey")]);
       if (gen !== readGen.current) return; // the method changed, or another file was picked, meanwhile
@@ -81,7 +82,7 @@ export function useProofFields<F extends string = never>() {
       setKeyText(text);
     } catch (e) {
       if (gen !== readGen.current) return;
-      fail(sentence(keyFileError(e) ?? "cannot read the key file"), "key");
+      fail(sentence(keyFileError(e) ?? t("proof.cannotReadKey")), "key");
       setFileGen((g) => g + 1);
     }
   };
@@ -140,30 +141,31 @@ type Fields = Omit<ReturnType<typeof useProofFields>, "errProps" | "fail"> & { e
 
 /** The method choice, the password or key-file fields, and the error line, as the sign-in screen shows them. */
 export function ProofFields({ f, groupLabel, focusPassword }: { f: Fields; groupLabel: string; focusPassword?: boolean }) {
+  const tr = useT();
   return (
     <>
       <div className="theme-seg signin-seg" role="radiogroup" aria-label={groupLabel}>
-        {METHODS.map(({ value, label }, i) => (
+        {METHODS.map(({ value }, i) => (
           <button key={value} type="button" data-v={value} role="radio" aria-checked={f.method === value} tabIndex={f.method === value ? 0 : -1} onClick={() => f.pick(value)} onKeyDown={(e) => f.moveMethod(e, i)}>
-            {label}
+            {value === "password" ? tr("proof.method.password") : tr("proof.method.key")}
           </button>
         ))}
       </div>
       {f.method === "password" ? (
         <label>
-          Password
+          {tr("proof.password")}
           <input type="password" autoFocus={focusPassword} autoComplete="current-password" value={f.password} {...f.errProps("password")} onChange={(e) => (f.setPassword(e.target.value), f.clearErr())} />
         </label>
       ) : (
         <>
           <label>
-            Key file
+            {tr("proof.keyFile")}
             <input key={f.fileGen} type="file" className="signin-file" {...f.errProps("key")} onChange={(e) => void f.readFile(e.target.files?.[0])} />
           </label>
-          <p className="signin-note">The key stays on this device. Only a signature is sent.</p>
+          <p className="signin-note">{tr("proof.keyNote")}</p>
           {f.keyEncrypted && (
             <label>
-              Passphrase
+              {tr("proof.passphrase")}
               <input type="password" autoComplete="off" value={f.passphrase} {...f.errProps("passphrase")} onChange={(e) => (f.setPassphrase(e.target.value), f.clearErr())} />
             </label>
           )}

@@ -101,11 +101,15 @@ test("phone layout shows one panel at a time with a switcher", () => {
   assert.match(fp, /pane && phone \? \([\s\S]*?className="fp-phonepane"/);
 });
 
+import { enGB } from "../src/i18n/en-GB.ts";
+
 test("phone drawers sit under the header, close on Escape or a tap outside, and one opens at a time", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.equal(enGB["app.closeNavigation"], "Close navigation");
+  assert.equal(enGB["app.openNavigation"], "Open navigation");
   assert.match(app, /function DrawerGuard[\s\S]*?e\.key === "Escape"[\s\S]*?pointerdown/);
   assert.match(app, /useState<"nav" \| "jobs" \| null>/);
-  assert.match(app, /aria-label=\{navOpen \? "Close navigation" : "Open navigation"\}/);
+  assert.match(app, /aria-label=\{navOpen \? t\("app\.closeNavigation"\) : t\("app\.openNavigation"\)\}/);
   assert.match(app, /onOpen=\{\(n, p, h\) => \{ closeDrawer\(\); openFromSide/);
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
   assert.match(css, /@media\(max-width:700px\),\(max-height:500px\) and \(max-width:1000px\)\{\s*\.phone-only\{display:inline-flex\}[\s\S]*?\.side,\.jobs-panel\{position:fixed;top:calc\(var\(--vv-top,0px\) \+ var\(--hdr-h,44px\)\)[\s\S]*?\.side\{left:0;transform:translateX\(-100%\)\}[\s\S]*?\.jobs-panel\{[^}]*translateX\(100%\)/);
@@ -131,6 +135,8 @@ test("phone selection bar clips nothing: it measures what fits and puts the rest
   assert.match(bar, /\.\.\.hidden\.map\(/);
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const header = app.slice(app.indexOf('<header className="site-header"'), app.indexOf("</header>"));
-  assert.match(header, /aria-label="Keyboard shortcuts"/);
-  assert.match(header, /aria-label="Settings"/);
+  assert.equal(enGB["app.keyboardShortcuts"], "Keyboard shortcuts");
+  assert.equal(enGB["settings.title"], "Settings");
+  assert.match(header, /aria-label=\{t\("app\.keyboardShortcuts"\)\}/);
+  assert.match(header, /aria-label=\{t\("settings\.title"\)\}/);
 });
