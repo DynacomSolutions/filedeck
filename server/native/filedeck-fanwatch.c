@@ -619,24 +619,6 @@ static void cache_clear(void) {
 /* Drop cached paths under `old_prefix` on `fsid` (plus negative entries on that
  * filesystem, since a moved dir may have entered a bind mount). Leaves unrelated
  * directories and other filesystems cached so temp-dir renames do not storm open_by_handle_at. */
-static void cache_invalidate_dir(const int *fsid, const char *old_prefix, size_t old_len) {
-	if (!cache_sets) return;
-	size_t total = cache_sets * WAYS;
-	if (total > 65536) { cache_clear(); return; }
-	for (size_t i = 0; i < total; i++) {
-		struct cent *e = &cache[i];
-		if (e->gen != cache_gen) continue;
-		if (memcmp(e->key, fsid, 8) != 0) continue;
-		if (!e->path || old_len == 0 || (old_len == 1 && old_prefix[0] == '/') ||
-		    (e->plen >= old_len && memcmp(e->path, old_prefix, old_len) == 0 && (e->plen == old_len || e->path[old_len] == '/'))) {
-			e->gen = 0;
-			free(e->path);
-			e->path = NULL;
-			e->plen = 0;
-		}
-	}
-}
-
 #define SHOWN 0 /* resolve_open: the place was found */
 #define NOT_HERE 1 /* this mount does not show the folder (a final answer for this mount) */
 #define TRY_AGAIN (-1) /* an error that may pass (no memory, no descriptor, a race): nothing is cached */
@@ -893,13 +875,8 @@ static void handle_at(const struct fanotify_event_metadata *ev, long long batch_
 
 	if (ev->mask & FAN_RENAME) {
 		int ok_new = rec_path(&newr, path, sizeof path) == 0;
-		unsigned long long misses_before = n_misses;
 		int ok_old = rec_path(&oldr, old, sizeof old) == 0;
-		int old_from_cache = ok_old && n_misses == misses_before;
-		if (isdir) {
-			if (old_from_cache) cache_invalidate_dir(oldr.fsid, old, strlen(old));
-			else cache_clear();
-		}
+		if (isdir) cache_clear();
 		if (ok_new && ok_old) {
 			thr_emit(rec_key(&oldr));
 			emit_move(isdir, newr.fsid, path, oldr.fsid, old);
@@ -909,13 +886,8 @@ static void handle_at(const struct fanotify_event_metadata *ev, long long batch_
 		return;
 	}
 	if (ev->mask & (FAN_MOVED_FROM | FAN_MOVED_TO)) { /* kernels without FAN_RENAME */
-		unsigned long long misses_before = n_misses;
 		int ok = rec_path(&dfid, path, sizeof path) == 0;
-		int from_cache = ok && n_misses == misses_before;
-		if (isdir) {
-			if (from_cache && (ev->mask & FAN_MOVED_FROM)) cache_invalidate_dir(dfid.fsid, path, strlen(path));
-			else cache_clear();
-		}
+		if (isdir) cache_clear();
 		if (!ok) { n_unresolved++; return; }
 		emit_vis((ev->mask & FAN_MOVED_FROM) ? 'D' : 'C', isdir, dfid.fsid, path);
 		return;
@@ -1307,7 +1279,8 @@ int main(int argc, char **argv) {
 	size_t inlen = 0;
 	struct pollfd pfd[3] = {{.fd = fan, .events = POLLIN}, {.fd = 0, .events = POLLIN}, {.fd = mfd, .events = POLLPRI}};
 	long long last_stats = now_ms();
-	long long last_active = 0;
+	long long rate_win_start = 0;
+	unsigned long long rate_win_events = 0;
 	int pace_cap = caps_unlimited ? COALESCE_MS : 5;
 	for (;;) {
 		/* nothing pending and no counters to report: sleep until a descriptor has news */
@@ -1394,8 +1367,13 @@ int main(int argc, char **argv) {
 		 * syscalls and Node epoll wakeups by ~50-100x. Idle single edits flush
 		 * immediately with 0 ms added latency. */
 		if (batch_events > 0) {
-			int sustained = !want_sync && !saw_overflow && !saw_dir_change && !big_read && (batch_events >= 16 || (last_active && now - last_active <= 20));
-			last_active = now;
+			if (rate_win_start == 0 || now - rate_win_start >= 100) {
+				rate_win_start = now;
+				rate_win_events = batch_events;
+			} else {
+				rate_win_events += batch_events;
+			}
+			int sustained = !want_sync && !saw_overflow && !saw_dir_change && !big_read && rate_win_events >= 256;
 			if (sustained && pace_cap > 0) {
 				int pace = pace_cap;
 				if (npend && thr_next > now && thr_next - now < pace) pace = (int)(thr_next - now);
