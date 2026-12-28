@@ -833,6 +833,7 @@ static void rec_read(struct rec *r, const struct fanotify_event_info_header *h) 
 }
 
 static int saw_overflow;
+static int saw_dir_change;
 
 /* Place in its filesystem of the entry a record names: its directory's place and the name ("." and "" mean the directory itself). */
 static int rec_path(const struct rec *r, char *dst, size_t cap) {
@@ -876,6 +877,7 @@ static void handle_at(const struct fanotify_event_metadata *ev, long long batch_
 		}
 	}
 	int isdir = (ev->mask & FAN_ONDIR) != 0;
+	if (isdir && (ev->mask & (FAN_CREATE | FAN_DELETE | FAN_RENAME | FAN_MOVED_FROM | FAN_MOVED_TO))) saw_dir_change = 1;
 	long long t = 0;
 	char path[PATH_MAX], old[PATH_MAX];
 
@@ -891,11 +893,11 @@ static void handle_at(const struct fanotify_event_metadata *ev, long long batch_
 
 	if (ev->mask & FAN_RENAME) {
 		int ok_new = rec_path(&newr, path, sizeof path) == 0;
+		unsigned long long misses_before = n_misses;
 		int ok_old = rec_path(&oldr, old, sizeof old) == 0;
+		int old_from_cache = ok_old && n_misses == misses_before;
 		if (isdir) {
-			if (ok_old) cache_invalidate_dir(oldr.fsid, old, strlen(old));
-			else if (oldr.have) cache_invalidate_dir(oldr.fsid, "", 0);
-			else if (newr.have) cache_invalidate_dir(newr.fsid, "", 0);
+			if (old_from_cache) cache_invalidate_dir(oldr.fsid, old, strlen(old));
 			else cache_clear();
 		}
 		if (ok_new && ok_old) {
@@ -907,10 +909,11 @@ static void handle_at(const struct fanotify_event_metadata *ev, long long batch_
 		return;
 	}
 	if (ev->mask & (FAN_MOVED_FROM | FAN_MOVED_TO)) { /* kernels without FAN_RENAME */
+		unsigned long long misses_before = n_misses;
 		int ok = rec_path(&dfid, path, sizeof path) == 0;
+		int from_cache = ok && n_misses == misses_before;
 		if (isdir) {
-			if (ok && (ev->mask & FAN_MOVED_FROM)) cache_invalidate_dir(dfid.fsid, path, strlen(path));
-			else if (dfid.have) cache_invalidate_dir(dfid.fsid, "", 0);
+			if (from_cache && (ev->mask & FAN_MOVED_FROM)) cache_invalidate_dir(dfid.fsid, path, strlen(path));
 			else cache_clear();
 		}
 		if (!ok) { n_unresolved++; return; }
@@ -1359,6 +1362,7 @@ int main(int argc, char **argv) {
 		unsigned long long batch_start = n_events;
 		int big_read = 0;
 		saw_overflow = 0;
+		saw_dir_change = 0;
 		for (;;) {
 			ssize_t len = read(fan, buf, sizeof buf);
 			if (len < 0) {
@@ -1390,12 +1394,17 @@ int main(int argc, char **argv) {
 		 * syscalls and Node epoll wakeups by ~50-100x. Idle single edits flush
 		 * immediately with 0 ms added latency. */
 		if (batch_events > 0) {
-			int sustained = !want_sync && !saw_overflow && !big_read && (batch_events >= 16 || (last_active && now - last_active <= 20));
+			int sustained = !want_sync && !saw_overflow && !saw_dir_change && !big_read && (batch_events >= 16 || (last_active && now - last_active <= 20));
 			last_active = now;
 			if (sustained && pace_cap > 0) {
 				int pace = pace_cap;
 				if (npend && thr_next > now && thr_next - now < pace) pace = (int)(thr_next - now);
-				if (pace > 0) (void)poll(&pfd[1], 2, pace);
+				if (pace > 0 && poll(&pfd[1], 2, pace) > 0) {
+					if (pfd[2].fd >= 0 && (pfd[2].revents & (POLLPRI | POLLERR))) {
+						out("#mounts\n", 8);
+						out_flush();
+					}
+				}
 			}
 		}
 	}

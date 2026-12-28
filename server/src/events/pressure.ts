@@ -229,7 +229,10 @@ export class PressureWatcher {
     const f = this.find(e.path);
     if (!f) {
       // no filesystem is known yet (the first event), or the table is old: read it, then place this change
-      if (!this.loading && (!this.fsList.length || this.o.now() - this.mountsAt >= this.o.mountsMs)) void this.loadMounts().then(() => this.place(e.path as string)).catch(() => undefined);
+      if (!this.loading && (!this.fsList.length || this.o.now() - this.mountsAt >= this.o.mountsMs)) {
+        const p = e.path;
+        void this.loadMounts().then(() => this.place(p)).catch(() => undefined);
+      }
       return;
     }
     this.touch(f);

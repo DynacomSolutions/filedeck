@@ -10,6 +10,7 @@ import { Filter, filterFromParams } from "../src/events/filter.ts";
 import { Journal, JournalGap, lineSeq } from "../src/events/journal.ts";
 import { LabelRules } from "../src/events/labels.ts";
 import { ownState } from "../src/events/own-state.ts";
+import { subscriberBody } from "../src/events/stream.ts";
 import { encodeEvent, type Matchable } from "../src/events/types.ts";
 import { MountIndex } from "../src/pressure/mount-index.ts";
 
@@ -1284,4 +1285,43 @@ test("Subscriber.nextChunk: coalesces contiguous and non-contiguous queued lines
   assert.equal(lines[10]!.kind, "move");
   assert.equal(lines[10]!.path, "/fast/to");
   sub.close();
+});
+
+test("Subscriber: retained lines detach from oversized journal staging slabs while sharing across subscribers", async () => {
+  const b = bus({ journal: { dir: tmp() } });
+  await b.whenServing();
+  const sub1 = await b.subscribe(new Filter({ prefix: ["/keep"] }), undefined, "socket");
+  const sub2 = await b.subscribe(new Filter({ prefix: ["/keep"] }), undefined, "socket");
+  const p = Buffer.from("/keep/a");
+  b.publishEntryBuf(0, false, p, 0, p.length, 1001);
+  const b1 = await sub1.next();
+  const b2 = await sub2.next();
+  assert.ok(b1 && b1.length === 1);
+  assert.ok(b2 && b2.length === 1);
+  assert.equal(b1[0]!.buffer.byteLength, b1[0]!.length);
+  assert.ok(b1[0]!.buffer.byteLength <= 16384);
+  assert.strictEqual(b1[0], b2[0]);
+  sub1.close();
+  sub2.close();
+});
+
+test("subscriberBody: falls back to sub.next() when nextChunk is absent", async () => {
+  let calls = 0;
+  let closed = false;
+  const fakeSub = {
+    next: async () => (calls++ === 0 ? [Buffer.from("{\"a\":1}\n"), Buffer.from("{\"a\":2}\n")] : null),
+    close: () => {
+      closed = true;
+    },
+  } as unknown as Subscriber;
+  const stream = subscriberBody(fakeSub);
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  for (;;) {
+    const r = await reader.read();
+    if (r.done) break;
+    chunks.push(r.value);
+  }
+  assert.equal(Buffer.concat(chunks).toString("utf8"), "{\"a\":1}\n{\"a\":2}\n");
+  assert.equal(closed, true);
 });

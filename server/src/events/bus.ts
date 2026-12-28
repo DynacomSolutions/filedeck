@@ -129,9 +129,17 @@ export class Subscriber {
       this.acceptSlice(seq, stageBuf, lineStart, lineLen);
       return null;
     }
-    const line = sharedLine ?? stageBuf.subarray(lineStart, lineStart + lineLen);
-    this.acceptSlice(seq, line, 0, line.length);
-    return line;
+    if (sharedLine === null) {
+      if (stageBuf.buffer.byteLength > 16384 && stageBuf.buffer.byteLength > lineLen) {
+        const copy = Buffer.allocUnsafeSlow(lineLen);
+        stageBuf.copy(copy, 0, lineStart, lineStart + lineLen);
+        sharedLine = copy;
+      } else {
+        sharedLine = stageBuf.subarray(lineStart, lineStart + lineLen);
+      }
+    }
+    this.acceptSlice(seq, sharedLine, 0, sharedLine.length);
+    return sharedLine;
   }
 
   /** Zero-allocation hot-path offer when `Matchable` is already populated (string `commitEntry`). */
@@ -146,12 +154,29 @@ export class Subscriber {
       this.acceptSlice(seq, stageBuf, lineStart, lineLen);
       return null;
     }
-    const line = sharedLine ?? stageBuf.subarray(lineStart, lineStart + lineLen);
-    this.acceptSlice(seq, line, 0, line.length);
-    return line;
+    if (sharedLine === null) {
+      if (stageBuf.buffer.byteLength > 16384 && stageBuf.buffer.byteLength > lineLen) {
+        const copy = Buffer.allocUnsafeSlow(lineLen);
+        stageBuf.copy(copy, 0, lineStart, lineStart + lineLen);
+        sharedLine = copy;
+      } else {
+        sharedLine = stageBuf.subarray(lineStart, lineStart + lineLen);
+      }
+    }
+    this.acceptSlice(seq, sharedLine, 0, sharedLine.length);
+    return sharedLine;
   }
 
   private acceptSlice(seq: number, buf: Buffer, off: number, len: number): void {
+    // Detach views into oversized staging slabs (e.g. 528 KiB journal buffers)
+    // whenever a line is retained without an immediate draining waiter, so a
+    // stalled or narrowly filtered subscriber cannot pin hundreds of MiB.
+    if (buf.buffer.byteLength > 16384 && buf.buffer.byteLength > len && (this.state === "replay" || this.qBuf.length > 0 || !this.waiter)) {
+      const copy = Buffer.allocUnsafeSlow(len);
+      buf.copy(copy, 0, off, off + len);
+      buf = copy;
+      off = 0;
+    }
     if (this.state === "replay") {
       this.liveBufs.push(buf);
       this.liveOffs.push(off);

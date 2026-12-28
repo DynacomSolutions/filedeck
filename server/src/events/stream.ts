@@ -7,7 +7,9 @@ export function subscriberBody(sub: Subscriber, signal?: AbortSignal): ReadableS
   return new ReadableStream<Uint8Array>(
     {
       async pull(ctl) {
-        const chunk = await sub.nextChunk();
+        const chunk = typeof sub.nextChunk === "function"
+          ? await sub.nextChunk()
+          : await sub.next().then((b) => (b ? (b.length === 1 ? b[0] : Buffer.concat(b)) : null));
         if (!chunk) {
           signal?.removeEventListener("abort", done);
           sub.close();
