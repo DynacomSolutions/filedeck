@@ -977,6 +977,91 @@ test("fanwatch: rapid #mounts bursts are coalesced into a single reconcile", asy
   s.done();
 });
 
+test("fanwatch: fast unmount and remount at the same path inside the debounce window is detected", async () => {
+  const stdinLines: string[] = [];
+  const procDir = fs.mkdtempSync(path.join(os.tmpdir(), "fanwatch-proc-"));
+  const mountsPath = path.join(procDir, "mounts");
+  const infoPath = path.join(procDir, "mountinfo");
+  cleanups.push(() => fs.rmSync(procDir, { recursive: true, force: true }));
+  fs.writeFileSync(mountsPath, "/dev/a / ext4 rw 0 0\n/dev/b /data ext4 rw 0 0\n");
+  const writeInfo = (dataId: number, dataDev = "8:2") => {
+    fs.writeFileSync(infoPath, [
+      "10 1 8:1 / / rw - ext4 /dev/a rw",
+      `${dataId} 10 ${dataDev} / /data rw - ext4 /dev/b rw`,
+    ].join("\n") + "\n");
+  };
+  writeInfo(11);
+  const s = setup({ procMounts: mountsPath, reconcileDebounceMs: 60 });
+  s.proc.stdin = { write: (line: string) => void stdinLines.push(line) };
+  await s.w.start();
+  s.w.line("#caps rename=1 target=1 unlimited=1 cache=16384 mounts=1 update=1");
+  s.w.line("#ready 2");
+  await sleep(40);
+
+  // Unmount and remount /data with identical device, fstype and fsroot, but a new mount ID, within one debounce window.
+  writeInfo(42);
+  s.w.line("#mounts");
+  s.w.line("#mounts");
+  await until(() => stdinLines.length >= 2, 5000);
+  assert.deepEqual(stdinLines, [
+    `del ${path.join(s.root, "data")}\n`,
+    `add ${path.join(s.root, "data")}\n`,
+  ]);
+  assert.deepEqual(s.stale, ["/data"]);
+  s.w.stop();
+  s.done();
+});
+
+test("fanwatch: handover flushes a pending debounced mount change before ending the session", async () => {
+  const stdinLines: string[] = [];
+  const ended: Array<{ id: number; clean: boolean }> = [];
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fanwatch-root-")));
+  fs.mkdirSync(path.join(root, "data"));
+  const mounts = path.join(os.tmpdir(), `fanwatch-mounts-${process.pid}-${Math.random().toString(36).slice(2)}`);
+  fs.writeFileSync(mounts, "/dev/a / ext4 rw 0 0\n/dev/b /data xfs rw 0 0\n");
+  cleanups.push(() => (fs.rmSync(mounts, { force: true }), fs.rmSync(root, { recursive: true, force: true })));
+  const stale: string[] = [];
+  const proc = new Fake();
+  const store = {
+    ...pendingFake(),
+    applyChanged: async () => {},
+    markStale: (v: string) => void stale.push(v),
+    sessionStart: async () => 7,
+    sessionTick: async () => ({ since: Date.now(), minEpoch: null, newer: true }),
+    sessionEnd: async (id: number, clean: boolean) => {
+      ended.push({ id, clean });
+    },
+  };
+  const w = new FanWatch(store, {
+    helper: "fake",
+    root,
+    procMounts: mounts,
+    settleMs: 40,
+    modifyMs: 300,
+    reconcileDebounceMs: 500,
+    handoverMs: 10,
+    spawn: () => proc,
+  });
+  proc.stdin = {
+    write: (line: string) => {
+      stdinLines.push(line);
+      if (line === "sync\n") queueMicrotask(() => w.line("#sync"));
+    },
+  };
+  await w.start();
+  w.line("#caps rename=1 target=1 unlimited=1 cache=16384 mounts=1 update=1");
+  w.line("#ready 2");
+  await until(() => w.status().ready, 2000);
+  await sleep(30);
+
+  // Swap the device at /data and trigger #mounts right before handover (inside the 500 ms debounce window).
+  fs.writeFileSync(mounts, "/dev/a / ext4 rw 0 0\n/dev/newdisk /data ext4 rw 0 0\n");
+  w.line("#mounts");
+  await w.handover(20);
+  assert.ok(stale.includes("/data"), "pending mount change must mark /data stale before handover ends");
+  assert.deepEqual(ended, [{ id: 7, clean: true }]);
+});
+
 test("fanwatch: one escaped or non-ASCII line in a stdout chunk does not break fast-path clean lines", async () => {
   const b = new EventBus({ node: "n1", journal: { dir: null } });
   await b.whenServing();

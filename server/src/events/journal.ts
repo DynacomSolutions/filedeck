@@ -192,6 +192,8 @@ export async function decompressZstdFrames(data: Buffer, maxOutputLength: number
   return parts.length === 1 ? parts[0]! : Buffer.concat(parts, total);
 }
 
+const MAX_ZSTD_FRAME_BYTES = 64 * 1024 * 1024;
+
 /**
  * Streaming multi-frame zstd decompressor for runtimes (such as Node 22) whose
  * built-in `createZstdDecompress` stops after the first concatenated frame.
@@ -203,6 +205,11 @@ export function createZstdFrameSplitterDecompressor(chunkSize?: number): Transfo
   return new Transform({
     highWaterMark: chunkSize,
     transform(chunk: Buffer, _encoding, cb) {
+      if (carry.length + chunk.length > MAX_ZSTD_FRAME_BYTES) {
+        carry = Buffer.alloc(0);
+        cb(new Error("zstd frame exceeds maximum size"));
+        return;
+      }
       const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
       let off = 0;
       const run = async () => {
@@ -214,6 +221,7 @@ export function createZstdFrameSplitterDecompressor(chunkSize?: number): Transfo
           const size = nextZstdFrameSize(buf, off);
           if (size < 0) throw new Error("invalid zstd frame");
           if (size === 0) break;
+          if (size > MAX_ZSTD_FRAME_BYTES) throw new Error("zstd frame exceeds maximum size");
           if (((buf.readUInt32LE(off) & 0xfffffff0) >>> 0) === 0x184d2a50) {
             off += size;
             continue;

@@ -175,6 +175,13 @@ test("readWatchMountSnapshot reads mountinfo once and skips statfs when only exc
   assert.equal(third.unchanged, false);
   assert.equal(third.roots.get("/srv"), "/sub");
   assert.equal(statfsMock.mock.callCount(), 4);
+
+  // Unmounting and remounting the same path/device/root with a new mount ID invalidates visibleKey.
+  fs.writeFileSync(infoPath, baseInfo.replace("11 10 8:2 / /srv", "99 10 8:2 /sub /srv"));
+  const fourth = await readWatchMountSnapshot("/", mountsPath, "/var/lib/kubelet/pods", third.visibleKey);
+  assert.equal(fourth.unchanged, false);
+  assert.equal(fourth.identities.get("/srv"), "99\x008:2");
+  assert.equal(statfsMock.mock.callCount(), 6);
 });
 
 test("fillMountPolicy caches layout across repeated calls with many runtime mounts", async (t) => {

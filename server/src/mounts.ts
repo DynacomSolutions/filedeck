@@ -69,35 +69,6 @@ export function unescapeMount(s: string): string {
   return s.includes("\\") ? s.replace(/\\([0-7]{3})/g, (_, o: string) => String.fromCharCode(parseInt(o, 8))) : s;
 }
 
-const PROC_READ_CHUNK = 256 * 1024;
-
-/**
- * Read a mount table file. Linux `/proc/<pid>/mounts` and `mountinfo` report
- * `st_size === 0`, which causes `fs.readFile` to issue ~100 sequential 8 KiB
- * libuv reads on large container hosts. Stream `/proc/` paths in 256 KiB chunks
- * instead, while keeping `fs.readFile` for regular fixture files.
- */
-async function readProcText(file: string): Promise<string> {
-  if (!file.startsWith("/proc/") && !file.includes("/proc/")) return fs.readFile(file, "utf8");
-  const fh = await fs.open(file, "r");
-  try {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    for (;;) {
-      const buf = Buffer.allocUnsafe(PROC_READ_CHUNK);
-      const { bytesRead } = await fh.read(buf, 0, PROC_READ_CHUNK, null);
-      if (bytesRead === 0) break;
-      chunks.push(bytesRead === PROC_READ_CHUNK ? buf : buf.subarray(0, bytesRead));
-      total += bytesRead;
-    }
-    if (chunks.length === 0) return "";
-    if (chunks.length === 1) return chunks[0]!.toString("utf8");
-    return Buffer.concat(chunks, total).toString("utf8");
-  } finally {
-    await fh.close();
-  }
-}
-
 /** Mount points under these never hold user files, even when trash discovery looks at every real filesystem. */
 const RUNTIME_PREFIXES = ["/proc", "/sys", "/dev", "/run/user", "/run/k3s", "/run/netns", "/var/lib/kubelet", "/var/lib/rancher", "/var/lib/containerd", "/var/lib/docker"];
 
@@ -233,12 +204,12 @@ export function rebaseMountTable(text: string, root: string): string {
  */
 export async function readMountTable(root: string, procMounts: string): Promise<string> {
   try {
-    return await readProcText(procMounts);
+    return await fs.readFile(procMounts, "utf8");
   } catch {
     if (root === "/" || procMounts !== `${root}/proc/1/mounts`) return "";
   }
   try {
-    return rebaseMountTable(await readProcText(`${root}/proc/mounts`), root);
+    return rebaseMountTable(await fs.readFile(`${root}/proc/mounts`, "utf8"), root);
   } catch {
     return "";
   }
@@ -527,12 +498,12 @@ async function readMountInfoText(root: string, procMounts: string): Promise<stri
   const info = procMounts.endsWith("/mounts") ? procMounts.slice(0, -"mounts".length) + "mountinfo" : "";
   if (!info) return "";
   try {
-    return await readProcText(info);
+    return await fs.readFile(info, "utf8");
   } catch {
     if (root === "/" || procMounts !== `${root}/proc/1/mounts`) return "";
   }
   try {
-    return rebaseMountInfo(await readProcText(`${root}/proc/self/mountinfo`), root);
+    return rebaseMountInfo(await fs.readFile(`${root}/proc/self/mountinfo`, "utf8"), root);
   } catch {
     return "";
   }
@@ -759,6 +730,7 @@ export interface WatchMountSnapshot {
   all: Mount[];
   excluded: number;
   roots: Map<string, string>;
+  identities: Map<string, string>;
 }
 
 /**
@@ -778,6 +750,7 @@ export async function readWatchMountSnapshot(
   const infoText = await readMountInfoText(root, procMounts);
   const rawVisible: RawMount[] = [];
   const roots = new Map<string, string>();
+  const identities = new Map<string, string>();
   let excluded = 0;
   if (infoText) {
     const visible = new Map<string, MountInfo>();
@@ -821,6 +794,7 @@ export async function readWatchMountSnapshot(
       if (normallyVisible(m, kubeletDir)) {
         rawVisible.push(m);
         roots.set(m.mountpoint, m.fsroot);
+        identities.set(m.mountpoint, `${m.id}\0${m.dev}`);
       }
     }
   } else {
@@ -855,14 +829,14 @@ export async function readWatchMountSnapshot(
     }
   }
   const visibleKey = rawVisible
-    .map((m) => `${m.mountpoint}\0${m.device}\0${m.fstype}\0${roots.get(m.mountpoint) ?? ""}`)
+    .map((m) => `${m.mountpoint}\0${m.device}\0${m.fstype}\0${roots.get(m.mountpoint) ?? ""}\0${identities.get(m.mountpoint) ?? ""}`)
     .sort()
     .join("\n");
   if (prevVisibleKey !== undefined && visibleKey === prevVisibleKey) {
-    return { unchanged: true, visibleKey, rawCount: rawVisible.length, all: [], excluded, roots };
+    return { unchanged: true, visibleKey, rawCount: rawVisible.length, all: [], excluded, roots, identities };
   }
   const all = await mountSizes(root, rawVisible);
-  return { unchanged: false, visibleKey, rawCount: rawVisible.length, all, excluded, roots };
+  return { unchanged: false, visibleKey, rawCount: rawVisible.length, all, excluded, roots, identities };
 }
 
 /** Count mount-table entries excluded because they are virtual or deliberately hidden runtime filesystems. */
