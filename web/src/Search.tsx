@@ -7,7 +7,7 @@ import { FileIcon } from "./FileIcon";
 import { X } from "lucide-react";
 import * as Ic from "lucide-react";
 import { Dropdown } from "./Dropdown";
-import { useI18n } from "./i18n";
+import { translate, useI18n } from "./i18n";
 
 interface Props {
   node: string;
@@ -45,7 +45,7 @@ export function SearchView({ node, dir, hidden, form, onForm, onClose, onReveal,
     const f = formRef.current;
     ac.current?.abort();
     if (!f.q && !f.content && f.types === "all") {
-      setErr(t("sr.enterCriteria"));
+      setErr(translate("sr.enterCriteria"));
       return;
     }
     const ctl = new AbortController();
@@ -64,11 +64,11 @@ export function SearchView({ node, dir, hidden, form, onForm, onClose, onReveal,
       .then((d) => ac.current === ctl && setDone(d))
       .catch((e: Error) => {
         if (ac.current !== ctl) return;
-        if (e.name === "AbortError") setErr(t("sr.cancelled"));
+        if (e.name === "AbortError") setErr(translate("sr.cancelled"));
         else setErr(e.message);
       })
       .finally(() => ac.current === ctl && setRunning(false));
-  }, [node, dir, hidden, t]);
+  }, [node, dir, hidden]);
 
   // A link or reload with a search in the URL reruns it; leaving cancels the walk on the node.
   useEffect(() => {

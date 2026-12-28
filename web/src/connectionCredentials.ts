@@ -1,4 +1,5 @@
-import { parseConnectionCredential, SHARE_EXPIRED, type ConnectionCredential } from "./connectionShare";
+import { parseConnectionCredential, shareExpiredText, type ConnectionCredential } from "./connectionShare";
+import { t } from "./i18n/index.ts";
 
 type StoredCredential = { key: CryptoKey; iv: Uint8Array<ArrayBuffer>; encrypted: ArrayBuffer };
 
@@ -80,11 +81,11 @@ export async function openSharedConnection(url: string): Promise<void> {
   const credential = await readConnectionCredential(url);
   if (!credential || credential.expiresAt <= Date.now()) {
     popup?.close();
-    throw new Error(credential ? SHARE_EXPIRED : "This sharing token is unavailable. Scan the QR code again.");
+    throw new Error(credential ? shareExpiredText() : t("share.err.unavailable"));
   }
   if (!popup) {
     const response = await redeemConnection(credential).catch(() => null);
-    if (response?.status === 401) throw new Error(SHARE_EXPIRED);
+    if (response?.status === 401) throw new Error(shareExpiredText());
     if (!response?.ok) throw new Error(OPEN_FAILED);
     if (target.href === location.href) location.reload();
     else location.assign(target.href);

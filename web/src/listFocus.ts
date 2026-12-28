@@ -1,10 +1,12 @@
-// Small pure helpers for the file list's keyboard focus and screen reader semantics (no imports: the web tests run it directly).
+import { formatNumber, t } from "./i18n/index.ts";
+
+// Small pure helpers for the file list's keyboard focus and screen reader semantics.
 
 /** What a row or tile is, for its accessible name (the icon is hidden from assistive technology). */
-export function entryKind(e: { type: string; linkDir?: boolean | undefined }): "Folder" | "Link" | "File" {
-  if (e.type === "dir" || e.linkDir) return "Folder";
-  if (e.type === "symlink") return "Link";
-  return "File";
+export function entryKind(e: { type: string; linkDir?: boolean | undefined }): string {
+  if (e.type === "dir" || e.linkDir) return t("list.kind.folder");
+  if (e.type === "symlink") return t("list.kind.link");
+  return t("list.kind.file");
 }
 
 /** id of the row at `index` in a panel's list (the panel's own prefix keeps ids unique across panels) */
@@ -61,7 +63,7 @@ export function focusPanelList(panelId: string, tries = 30): () => void {
 /** The live-region text for the list: what is there once it has settled (empty while loading or streaming, so nothing chatters). */
 export function listAnnouncement(o: { loading: boolean; streaming: boolean; total: number; shown: number; filtered: boolean; error: boolean }): string {
   if (o.loading || o.streaming || o.error) return "";
-  if (o.total === 0) return "Empty folder";
-  if (o.filtered) return o.shown === 0 ? "No entries match the filter" : `${o.shown.toLocaleString()} of ${o.total.toLocaleString()} entries match the filter`;
-  return `${o.total.toLocaleString()} ${o.total === 1 ? "entry" : "entries"}`;
+  if (o.total === 0) return t("list.emptyFolder");
+  if (o.filtered) return o.shown === 0 ? t("list.noMatches") : t("list.filteredCount", { shown: formatNumber(o.shown), total: formatNumber(o.total) });
+  return t(o.total === 1 ? "list.entryOne" : "list.entryMany", { count: formatNumber(o.total) });
 }

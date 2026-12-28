@@ -1,6 +1,6 @@
 import { createContext, createElement, useContext, useMemo, useSyncExternalStore, type ReactNode } from "react";
-import { enGB } from "./en-GB";
-import { th } from "./th";
+import { enGB } from "./en-GB.ts";
+import { th } from "./th.ts";
 
 export type Locale = "en-GB" | "th";
 export const DEFAULT_LOCALE: Locale = "en-GB";

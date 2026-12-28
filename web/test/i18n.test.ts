@@ -20,6 +20,17 @@ import {
   type Locale,
   type MessageKey,
 } from "../src/i18n/index.ts";
+import { pageTitle } from "../src/AccessibilityChrome.tsx";
+import { etaText, statusPill } from "../src/jobRow.ts";
+import { missingProof } from "../src/proofFields.ts";
+import { entryKind, listAnnouncement } from "../src/listFocus.ts";
+import { diskTabLabel, passwordPromptText } from "../src/passwordPrompt.ts";
+import { downloadConfirmPrompt, downloadMenuLabel } from "../src/download.ts";
+import { formProblems } from "../src/accountForm.ts";
+import { systemUserProblem } from "../src/admin.ts";
+import { parseAddress } from "../src/address.ts";
+import { DISK_STATE_LABELS, diskErrorMessage } from "../src/disks.ts";
+import { shareExpiredText } from "../src/connectionShare.ts";
 
 function placeholders(template: string): string[] {
   const found = new Set<string>();
@@ -226,4 +237,57 @@ test("locale-aware number, date, time, and date-time formatters work for en-GB a
   assert.equal(formatDate(Number.NaN), "");
   assert.equal(formatTime(Number.NaN), "");
   assert.equal(formatDateTime(Number.NaN), "");
+});
+
+test("pageTitle preserves folder path and node name in Thai mode via data attributes", () => {
+  const prevDocument = globalThis.document;
+  const fakeList = {
+    getAttribute(attr: string) {
+      if (attr === "data-path") return "/data/reports";
+      if (attr === "data-node") return "hq0";
+      if (attr === "aria-label") return translate("fp.filesInAria", { path: "/data/reports", node: "hq0" }, "th");
+      return null;
+    },
+  };
+  const fakeDoc = {
+    documentElement: { lang: "th" },
+    activeElement: null,
+    querySelectorAll: () => [],
+    querySelector(selector: string) {
+      if (selector.includes(".fp-scroll")) return fakeList;
+      return null;
+    },
+  };
+  Object.defineProperty(globalThis, "document", { configurable: true, value: fakeDoc });
+  try {
+    setLocale("th");
+    assert.equal(pageTitle(), "/data/reports · hq0 · FileDeck");
+  } finally {
+    Object.defineProperty(globalThis, "document", { configurable: true, value: prevDocument });
+    setLocale(DEFAULT_LOCALE);
+  }
+});
+
+test("TS helper modules return Thai translations when locale is th", () => {
+  try {
+    setLocale("th");
+    assert.equal(statusPill("running", { pct: 42 }).label, th["job.state.runningPct"].replace("{pct}", "42"));
+    assert.equal(etaText(30), th["job.eta.underMinute"]);
+    assert.equal(missingProof({ method: "password", password: "", keyText: "", keyEncrypted: false, passphrase: "" })?.message, th["proof.enterPassword"]);
+    assert.equal(entryKind({ type: "dir" }), th["list.kind.folder"]);
+    assert.equal(entryKind({ type: "file" }), th["list.kind.file"]);
+    assert.equal(listAnnouncement({ loading: false, streaming: false, total: 6, shown: 6, filtered: false, error: false }), th["list.entryMany"].replace("{count}", "6"));
+    assert.equal(passwordPromptText("incorrect", "archive", "docs.zip").placeholder, th["pw.placeholder.incorrect"]);
+    assert.equal(diskTabLabel("hq0"), th["pw.diskTab.live"]);
+    assert.equal(downloadMenuLabel([{ name: "a.txt", type: "file", dir: false }]), th["dl.menu.download"]);
+    assert.equal(downloadConfirmPrompt([{ name: "Demo.app", type: "dir", dir: true }])?.title, th["dl.confirm.titleOne"]);
+    assert.ok(formProblems({ name: "root", password: "", admin: false, machines: [], sources: {}, tailnet: [] }).includes(th["accForm.err.rootNotAllowed"]));
+    assert.equal(systemUserProblem("root"), th["admin.err.sysUserRoot"]);
+    assert.deepEqual(parseAddress("", { node: "hq0", path: "/" }, ["hq0"]), { error: th["addr.err.empty"] });
+    assert.equal(DISK_STATE_LABELS.red, th["disks.state.red"]);
+    assert.equal(diskErrorMessage({ status: 403 }), th["disks.err.forbidden"]);
+    assert.equal(shareExpiredText(), th["share.err.expired"]);
+  } finally {
+    setLocale(DEFAULT_LOCALE);
+  }
 });

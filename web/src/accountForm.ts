@@ -1,4 +1,5 @@
 import type { AccountInput, AccountView, NodeAccess, SourceAccess } from "./admin";
+import { t } from "./i18n/index.ts";
 
 /**
  * The account editor's form, and the step to and from what the hub takes and gives. `formProblems` is the client-side twin of the hub's
@@ -100,20 +101,20 @@ export function formChanged(start: AccountForm, now: AccountForm): boolean {
 export function formProblems(f: AccountForm): string[] {
   const out: string[] = [];
   const name = f.name.trim();
-  if (name === "root") out.push("The name root is not allowed.");
-  else if (!NAME.test(name)) out.push("The name must be 1 to 32 characters of a-z, 0-9, _, . and -, and start with a-z or _.");
+  if (name === "root") out.push(t("accForm.err.rootNotAllowed"));
+  else if (!NAME.test(name)) out.push(t("accForm.err.nameInvalid"));
   // counted in characters (code points), as the hub counts them
   const length = [...f.password].length;
-  if (f.password !== "" && (length < MIN_PASSWORD || length > MAX_PASSWORD)) out.push(`The password must be ${MIN_PASSWORD} to ${MAX_PASSWORD} characters.`);
+  if (f.password !== "" && (length < MIN_PASSWORD || length > MAX_PASSWORD)) out.push(t("accForm.err.passwordLength", { min: MIN_PASSWORD, max: MAX_PASSWORD }));
   for (const m of f.machines) {
     const grants = m.grants.filter((g) => g.path.trim() !== "");
-    if (m.runAs.trim() === "" && grants.length > 0) out.push(`Give a run-as user on ${m.node}, or remove its folders.`);
-    if (m.runAs.trim() !== "" && grants.length === 0) out.push(`Give at least one folder on ${m.node}, or clear its run-as user.`);
-    for (const g of grants) if (!g.path.trim().startsWith("/")) out.push(`A folder on ${m.node} must start with /: ${g.path.trim()}`);
+    if (m.runAs.trim() === "" && grants.length > 0) out.push(t("accForm.err.missingRunAs", { node: m.node }));
+    if (m.runAs.trim() !== "" && grants.length === 0) out.push(t("accForm.err.missingFolder", { node: m.node }));
+    for (const g of grants) if (!g.path.trim().startsWith("/")) out.push(t("accForm.err.folderSlash", { node: m.node, path: g.path.trim() }));
   }
   const links = cleanLinks(f.tailnet);
-  for (const l of links) if (linkKind(l) === null) out.push(`This is not a tailnet login or tag: ${l}`);
-  if (links.length > MAX_LINKS) out.push(`At most ${MAX_LINKS} tailnet links per account.`);
+  for (const l of links) if (linkKind(l) === null) out.push(t("accForm.err.invalidTailnet", { link: l }));
+  if (links.length > MAX_LINKS) out.push(t("accForm.err.maxLinks", { max: MAX_LINKS }));
   return out;
 }
 

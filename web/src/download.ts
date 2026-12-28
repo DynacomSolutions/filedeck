@@ -1,4 +1,5 @@
 import type { Entry } from "./api";
+import { t } from "./i18n/index.ts";
 
 export interface DownloadRef {
   node: string;
@@ -55,9 +56,9 @@ export function groupDownloadRefs<T extends DownloadRef>(refs: T[]): DownloadGro
 export function downloadMenuLabel(refs: Pick<DownloadRef, "name" | "type" | "dir">[]): string {
   if (refs.length === 1) {
     const one = refs[0]!;
-    if (isSingleFileRef(one) || isAppName(one.name)) return "Download";
+    if (isSingleFileRef(one) || isAppName(one.name)) return t("dl.menu.download");
   }
-  return "Download as zip";
+  return t("dl.menu.zip");
 }
 
 /** Confirmation prompt when a download includes one or more `.app` items, or null when no confirmation is needed. */
@@ -68,21 +69,21 @@ export function downloadConfirmPrompt(refs: Pick<DownloadRef, "name" | "type" | 
     const one = apps[0]!;
     if (one.dir) {
       return {
-        title: "Download application",
-        message: `Are you sure you want to download "${one.name}"? macOS application bundles are folders, so the browser will download a zip archive that extracts back to "${one.name}" with permissions preserved.`,
-        action: "Download",
+        title: t("dl.confirm.titleOne"),
+        message: t("dl.confirm.bundleMsg", { name: one.name }),
+        action: t("dl.menu.download"),
       };
     }
     return {
-      title: "Download application",
-      message: `Are you sure you want to download "${one.name}"?`,
-      action: "Download",
+      title: t("dl.confirm.titleOne"),
+      message: t("dl.confirm.singleMsg", { name: one.name }),
+      action: t("dl.menu.download"),
     };
   }
-  const names = apps.length <= 3 ? apps.map((a) => `"${a.name}"`).join(", ") : `${apps.length} applications`;
+  const names = apps.length <= 3 ? apps.map((a) => `"${a.name}"`).join(", ") : t("dl.confirm.manyApps", { count: apps.length });
   return {
-    title: apps.length === 1 ? "Download application" : "Download applications",
-    message: `Are you sure you want to download ${names} as part of this ${refs.length}-item selection?`,
-    action: "Download",
+    title: apps.length === 1 ? t("dl.confirm.titleOne") : t("dl.confirm.titleMany"),
+    message: t("dl.confirm.selectionMsg", { names, count: refs.length }),
+    action: t("dl.menu.download"),
   };
 }

@@ -1,4 +1,5 @@
 import { decodeState, leaves } from "./urlState.ts";
+import { t as tr } from "./i18n/index.ts";
 
 /** Pure helpers for the address bar: URI formatting, parsing pasted forms and fuzzy matching. */
 
@@ -60,23 +61,23 @@ const NODE_FORM = /^([^/:\s][^/:]*):(.*)$/;
  */
 export function parseAddress(text: string, cur: Where, nodes: string[]): Parsed {
   const t = text.trim();
-  if (!t) return { error: "Type a location, for example node-a:/home" };
+  if (!t) return { error: tr("addr.err.empty") };
   if (/^https?:\/\//i.test(t)) {
     try {
       const { pathname, search } = new URL(t);
       const st = decodeState(search, pathname);
       const l = st && leaves(st.tree).find((x) => x.id === st.active);
-      if (!l || l.view) return { error: "That link has no panel location" };
+      if (!l || l.view) return { error: tr("addr.err.noPanelLocation") };
       return { node: l.node, path: normPath(l.path), ...(l.sel ? { select: l.sel } : {}) };
     } catch {
-      return { error: "Not a valid link" };
+      return { error: tr("addr.err.invalidLink") };
     }
   }
   const m = NODE_FORM.exec(t);
   if (m) {
     const name = m[1]!;
     const node = nodes.length ? findNode(name, nodes) : name;
-    if (!node) return { error: `Unknown node or source "${name}"` };
+    if (!node) return { error: tr("addr.err.unknownNode", { name }) };
     return { node, path: normPath(m[2] || "/") };
   }
   if (t.startsWith("/")) return { node: cur.node, path: normPath(t) };

@@ -1245,6 +1245,8 @@ export function FilePanel({ leaf, active, onFocus, onNavigate, onOpenPanel, root
         aria-busy={loading}
         aria-activedescendant={activeRowId}
         aria-label={t("fp.filesInAria", { path, node })}
+        data-path={path}
+        data-node={node}
         onScroll={onListScroll}
         {...(view !== "grid" ? { "aria-rowcount": visible.length + 1 } : {})}
         onFocus={(e) => {

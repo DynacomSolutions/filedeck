@@ -20,9 +20,9 @@ function dialogName(dialog: HTMLElement): string {
   return dialog.querySelector("h1, h2, h3, [role='heading']")?.textContent?.trim() ?? t("a11y.dialog");
 }
 
-function pageTitle() {
+export function pageTitle() {
   const dialogs = [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].filter(isVisibleDialog);
-  const focused = document.activeElement instanceof HTMLElement ? document.activeElement.closest<HTMLElement>('[role="dialog"]') : null;
+  const focused = typeof HTMLElement !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement.closest<HTMLElement>('[role="dialog"]') : null;
   const topmost = dialogs.reduce<HTMLElement | null>((chosen, candidate) => {
     if (!chosen) return candidate;
     const zIndex = Number.parseInt(getComputedStyle(candidate).zIndex, 10) || 0;
@@ -38,15 +38,12 @@ function pageTitle() {
   if (activePanel?.querySelector('[role="tab"][aria-selected="true"][id$="-health-tab"]')) return `${t("a11y.nodeHealth")} · ${brand.title}`;
   if (document.querySelector(`main[aria-label="${t("app.disksWorkspace")}"]`)) return `${t("app.disks")} · ${brand.title}`;
 
-  const focusedList = document.activeElement?.closest<HTMLElement>(".fp-scroll[aria-label]");
-  const activeList = document.querySelector<HTMLElement>(".fp.active .fp-scroll[aria-label]");
-  const label = (focusedList ?? activeList)?.getAttribute("aria-label");
-  const locationText = label?.startsWith("Files in ") && label.endsWith(". Arrow keys select, Enter opens.")
-    ? label.slice("Files in ".length, -". Arrow keys select, Enter opens.".length)
-    : "";
-  const separator = locationText.lastIndexOf(" on ");
-  const location: [string, string] | null = separator < 0 ? null : [locationText.slice(0, separator), locationText.slice(separator + 4)];
-  if (location) return `${location[0]} · ${location[1]} · ${brand.title}`;
+  const focusedList = document.activeElement?.closest<HTMLElement>(".fp-scroll[data-path][data-node], .fp-scroll[aria-label]");
+  const activeList = document.querySelector<HTMLElement>(".fp.active .fp-scroll[data-path][data-node], .fp.active .fp-scroll[aria-label]");
+  const listEl = focusedList ?? activeList;
+  const dataPath = listEl?.getAttribute("data-path");
+  const dataNode = listEl?.getAttribute("data-node");
+  if (dataPath && dataNode) return `${dataPath} · ${dataNode} · ${brand.title}`;
 
   return `${t("app.files")} · ${brand.title}`;
 }
@@ -65,7 +62,7 @@ export function AccessibilityChrome() {
       document.title = pageTitle();
     };
     const observer = new MutationObserver(updateTitle);
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label", "aria-labelledby", "aria-modal", "aria-hidden", "aria-selected", "data-document-title", "class", "hidden", "style"] });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label", "aria-labelledby", "aria-modal", "aria-hidden", "aria-selected", "data-document-title", "data-path", "data-node", "class", "hidden", "style"] });
     document.addEventListener("focusin", updateTitle);
     updateTitle();
 

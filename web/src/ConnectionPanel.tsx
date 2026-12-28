@@ -1,7 +1,7 @@
 import { Abbreviation } from "./TechnicalGlossary";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { Camera, Upload } from "lucide-react";
-import { decodeConnection, parseConnectionCredential, savedConnectionTarget, secureConnection, SHARE_EXPIRED, shareConnection, type Connection, type ConnectionCredential, type ConnectionPanelRoute } from "./connectionShare";
+import { decodeConnection, parseConnectionCredential, savedConnectionTarget, secureConnection, shareConnection, shareExpiredText, type Connection, type ConnectionCredential, type ConnectionPanelRoute } from "./connectionShare";
 import { connectionQr } from "./connectionQr";
 import { useDialogFocus } from "./dialogFocus";
 import { createQrReader, QrImageError, readQrImage } from "./qrDecoder";
@@ -255,7 +255,7 @@ export function AddConnection({ origin }: { origin: string }) {
       setError(t("conn.invalidQr"));
       return false;
     }
-    setError(connection.credential && connection.credential.expiresAt <= Date.now() ? SHARE_EXPIRED : "");
+    setError(connection.credential && connection.credential.expiresAt <= Date.now() ? shareExpiredText() : "");
     setMessage("");
     setCandidate(connection);
     setCamera(false);
@@ -321,7 +321,7 @@ export function AddConnection({ origin }: { origin: string }) {
             <button type="button" disabled={saving || (candidate.credential?.expiresAt ?? Infinity) <= Date.now()} onClick={async () => {
               const { credential, name, url } = candidate;
               if (credential && credential.expiresAt <= Date.now()) {
-                setError(SHARE_EXPIRED);
+                setError(shareExpiredText());
                 return;
               }
               setSaving(true);
