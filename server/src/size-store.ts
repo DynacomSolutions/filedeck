@@ -300,7 +300,18 @@ const relief = walkRelief;
 const RELIEF_PAUSES = 3;
 /** a walk asks for relief only after this many steps: a re-read of one changed folder cannot fill the kernel's dentry cache (row 255) */
 const RELIEF_AFTER_STEPS = 64;
-const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const sleepMs = (ms: number, signal?: AbortSignal) => new Promise<void>((r) => {
+  if (signal?.aborted) return r();
+  const onAbort = () => {
+    clearTimeout(t);
+    r();
+  };
+  const t = setTimeout(() => {
+    signal?.removeEventListener("abort", onAbort);
+    r();
+  }, ms);
+  signal?.addEventListener("abort", onAbort, { once: true });
+});
 /** folders read ahead at once, and how many may wait before further read-ahead is dropped */
 const AHEAD = 32;
 const AHEAD_QUEUE = 256;
@@ -1944,12 +1955,12 @@ export class SizeStore {
       // Target 10 ms of active background work per second. Check between
       // small batches and keep the existing bound after a slow I/O operation.
       if (this.o.cpuShare !== 0) {
-        await sleepMs(Math.min(2000, Math.max(50, elapsed * 99)));
+        await sleepMs(Math.min(2000, Math.max(50, elapsed * 99)), ctl.signal);
         this.fillPacedMs += performance.now() - pausedAt;
       }
       interrupted();
       while (mode.automatic?.foregroundRunning()) {
-        await sleepMs(100);
+        await sleepMs(100, ctl.signal);
         interrupted();
       }
       batchStart = performance.now();
@@ -3038,13 +3049,14 @@ export class SizeStore {
       const parents = new Map<string, string[]>();
       const leaves: { row: Row; delta: number[] }[] = [];
       const staleRoots: string[] = [];
+      const coveredByStale: string[] = [];
       await Promise.all(targets.map((p) => this.io(async () => {
         if (!valid()) return;
         const before = known.get(p);
         const parent = parentOf(p);
         if (!before && !known.has(parent)) {
           if (staleRoots.some((r) => atOrBelow(p, r))) {
-            done.add(p);
+            coveredByStale.push(p);
             return;
           }
           const belowRows = await this.read("below", "SELECT 1 FROM sizes WHERE path > ? AND path < ? LIMIT 1", [...below(p)], null);
@@ -3096,6 +3108,7 @@ export class SizeStore {
           for (const p of staleRoots) this.markStale(p);
         }
         for (const p of staleRoots) done.add(p);
+        for (const p of coveredByStale) done.add(p);
       }
       if (leaves.length && valid()) {
         const current = await policy?.refresh();

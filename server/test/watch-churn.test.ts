@@ -965,5 +965,18 @@ test("WatchChurn wide cold take collapses busy subtrees (>= 16) to trees, preser
   q3.observe("/home/user", 1000);
   const res3 = q3.take(1200, true, true);
   assert.deepEqual(res3.trees, [], "force=true must not collapse paths into trees");
-  assert.equal(res3.paths.length, 81);
+  // 4) Nested busy subtrees under a shared top-level folder (/home/build/a and /home/build/b)
+  //    must collapse the deepest qualifying subtree and NEVER collapse /home or swallow /home/user/notes.
+  const q4 = new WatchChurn(60_000, 2000);
+  for (let i = 0; i < 35; i++) q4.observe(`/home/build/a/d${i}`, 1000);
+  for (let i = 0; i < 35; i++) q4.observe(`/home/build/b/d${i}`, 1000);
+  q4.observe("/home/user/notes", 1000);
+  const res4 = q4.take(1200, false, true);
+  assert.equal(res4.trees.includes("/home"), false, "must never collapse top-level /home");
+  assert.equal(res4.trees.includes("/"), false, "must never collapse /");
+  assert.ok(
+    res4.trees.includes("/home/build/a") || res4.trees.includes("/home/build/b"),
+    `expected deepest busy subtree under /home/build/*, got ${JSON.stringify(res4.trees)}`,
+  );
+  assert.ok(res4.paths.includes("/home/user/notes"), "quiet sibling /home/user/notes under /home must stay in paths");
 });

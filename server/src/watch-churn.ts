@@ -432,6 +432,11 @@ export class WatchChurn {
     let paths = coldPaths;
     if (!force && batchCold && paths.length >= 64) {
       const counts = new Map<string, number>();
+      const depthOf = (p: string) => {
+        let d = 0;
+        for (let i = 0; i < p.length; i++) if (p.charCodeAt(i) === 47) d++;
+        return d;
+      };
       for (const p of paths) {
         for (let a = p; a && a !== "/"; a = parent(a)) {
           counts.set(a, (counts.get(a) ?? 0) + 1);
@@ -439,11 +444,15 @@ export class WatchChurn {
       }
       while (paths.length >= 64) {
         let best = "";
+        let bestDepth = 1;
         let bestCount = 15;
         for (const [a, count] of counts) {
           if (count < 16) continue;
-          if (count > bestCount || (count === bestCount && a.length > best.length)) {
+          const d = depthOf(a);
+          if (d < 2) continue;
+          if (d > bestDepth || (d === bestDepth && (count > bestCount || (count === bestCount && a.length > best.length)))) {
             best = a;
+            bestDepth = d;
             bestCount = count;
           }
         }

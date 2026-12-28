@@ -1327,7 +1327,7 @@ test("subscriberBody: falls back to sub.next() when nextChunk is absent", async 
   assert.equal(closed, true);
 });
 
-test("journal: zstd flush, clean restart/reopen (scanTail), multi-frame seek replay, early stop, failed flush, and legacy gzip upgrade", async () => {
+test("journal: packed segment flush, clean restart/reopen (scanTail), multi-frame seek replay, early stop, failed flush, and legacy gzip upgrade", async () => {
   const dir = tmp();
   const j = new Journal({ dir, node: "n1", ringEvents: 2, flushMs: 5000 });
   await j.open();
@@ -1336,9 +1336,11 @@ test("journal: zstd flush, clean restart/reopen (scanTail), multi-frame seek rep
     if (i % 4 === 0) await j.flush();
   }
   const zstFiles = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl.zst"));
-  assert.equal(zstFiles.length, 1, "expected zstd compressed segment on Node 26");
+  const gzFiles = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl.gz"));
+  assert.equal(zstFiles.length + gzFiles.length, 1, "expected one packed segment (.jsonl.zst or .jsonl.gz fallback)");
+  const usingZstd = zstFiles.length === 1;
 
-  // Seek-point replay across multiple zstd frames without skipping or repeating boundaries.
+  // Seek-point replay across multiple frames/members without skipping or repeating boundaries.
   for (const after of [0, 3, 4, 5, 7, 8, 9]) {
     const got: number[] = [];
     for await (const chunk of j.read(after, 12)) {
@@ -1355,17 +1357,22 @@ test("journal: zstd flush, clean restart/reopen (scanTail), multi-frame seek rep
   }
   assert.ok(early > 0);
 
-  // Clean close writes zstdEpoch metadata; reopen continues the same epoch via scanTail.
+  // Clean close writes zstdEpoch (or gzipEpoch on fallback) metadata; reopen continues the same epoch via scanTail.
   const epoch = j.epoch;
   await j.close();
   const meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8")) as Record<string, unknown>;
-  assert.equal(meta.zstdEpoch, epoch);
+  if (usingZstd) {
+    assert.equal(meta.zstdEpoch, epoch);
+    assert.equal(meta.gzipEpoch, undefined);
+  } else {
+    assert.equal(meta.gzipEpoch, epoch);
+    assert.equal(meta.zstdEpoch, undefined);
+  }
   assert.equal(meta.epoch, undefined);
-  assert.equal(meta.gzipEpoch, undefined);
 
   const j2 = new Journal({ dir, node: "n1", ringEvents: 2, flushMs: 5000 });
   await j2.open();
-  assert.equal(j2.epoch, epoch, "reopen must continue zstdEpoch cleanly");
+  assert.equal(j2.epoch, epoch, "reopen must continue packed epoch cleanly");
   assert.equal(j2.head, 12);
   // Append another frame after reopen and verify full replay from seq 0..16.
   for (let i = 13; i <= 16; i++) {

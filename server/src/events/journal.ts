@@ -69,16 +69,37 @@ interface Segment {
 
 interface ZstdBindings {
   zstdCompress?: (buf: Buffer, opts: { params?: Record<number, number> }, cb: (err: Error | null, res: Buffer) => void) => void;
+  zstdCompressSync?: (buf: Buffer, opts?: { params?: Record<number, number> }) => Buffer;
   zstdDecompress?: (buf: Buffer, opts: { maxOutputLength?: number }, cb: (err: Error | null, res: Buffer) => void) => void;
+  zstdDecompressSync?: (buf: Buffer, opts?: { maxOutputLength?: number }) => Buffer;
   createZstdDecompress?: (opts?: { chunkSize?: number }) => Transform;
   constants: typeof constants & { ZSTD_c_compressionLevel?: number };
 }
 
 const zstd = zlib as unknown as ZstdBindings;
-const HAS_ZSTD = typeof zstd.zstdCompress === "function"
-  && typeof zstd.zstdDecompress === "function"
-  && typeof zstd.createZstdDecompress === "function";
 const ZSTD_LEVEL_PARAM = zstd.constants.ZSTD_c_compressionLevel;
+
+/** Node 22's zstd decoder stops after the first concatenated frame; enable zstd only when a two-frame probe decodes in full. */
+function probeZstdMultiFrame(): boolean {
+  if (typeof zstd.zstdCompress !== "function"
+    || typeof zstd.zstdCompressSync !== "function"
+    || typeof zstd.zstdDecompress !== "function"
+    || typeof zstd.zstdDecompressSync !== "function"
+    || typeof zstd.createZstdDecompress !== "function") {
+    return false;
+  }
+  try {
+    const opts = ZSTD_LEVEL_PARAM !== undefined ? { params: { [ZSTD_LEVEL_PARAM]: 1 } } : {};
+    const f1 = zstd.zstdCompressSync(Buffer.from("frame-one\n"), opts);
+    const f2 = zstd.zstdCompressSync(Buffer.from("frame-two\n"), opts);
+    const out = zstd.zstdDecompressSync(Buffer.concat([f1, f2]));
+    return out.toString("utf8") === "frame-one\nframe-two\n";
+  } catch {
+    return false;
+  }
+}
+
+const HAS_ZSTD = probeZstdMultiFrame();
 
 const SEG = /^seg-(\d{15})\.jsonl(\.gz|\.zst)?$/;
 const gzipCompress = promisify(gzip);
