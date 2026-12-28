@@ -26,7 +26,10 @@ export function AccountMenu({ account, onAsRoot, onAccounts }: { account: Accoun
   if (account.method === "tailscale") {
     const subject = account.tailnet;
     const label = subject ? t("accountMenu.tailscaleAs", { subject }) : t("accountMenu.tailscale");
-    items.push({ label, content: <span className="ctx-text"><bdi>{label}</bdi></span>, disabled: true, icon: KeyRound });
+    const content = subject
+      ? <span className="ctx-text">{t("accountMenu.tailscaleAs").split(/(\{subject\})/g).map((part, i) => (part === "{subject}" ? <bdi key={i}>{subject}</bdi> : part))}</span>
+      : <span className="ctx-text">{label}</span>;
+    items.push({ label, content, disabled: true, icon: KeyRound });
   }
   items.push("sep");
   if (account.admin && onAccounts) items.push({ label: t("accountMenu.accounts"), icon: Users, onSelect: onAccounts });
