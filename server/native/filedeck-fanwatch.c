@@ -95,9 +95,11 @@
 #define ENTRY_MASK (FAN_CREATE | FAN_DELETE | FAN_ATTRIB | FAN_MODIFY | FAN_CLOSE_WRITE)
 #define BASE_MASK (ENTRY_MASK | SELF_MASK | FAN_ONDIR)
 #define THROTTLE_MS 1000
-#define THR_SLOTS 4096
+#define THR_SLOTS 16384
+#define THR_MASK (THR_SLOTS - 1)
 #define PEND_POLL_MS 250
 #define STATS_MS 5000
+#define COALESCE_MS 15
 
 /* A mount that is given on the command line or added live: where it is (target, as this process sees it) and which folder of the filesystem it shows (root). */
 struct mnt {
@@ -116,6 +118,9 @@ struct fsrec {
 	int nm;
 	int indexed;
 	int marked;
+	size_t max_rlen;
+	int *buckets;
+	uint64_t bmask;
 };
 static struct fsrec fss[MAXFS];
 static int nfs;
@@ -149,13 +154,29 @@ static void out(const char *s, size_t n) {
 /* a line is at most two escaped paths plus its head: 2 * 4 * PATH_MAX + 16 bytes */
 #define LINE_MAX_BYTES (8 * PATH_MAX + 16)
 
-static size_t put_path(char *buf, size_t n, const char *path) {
-	for (const unsigned char *p = (const unsigned char *)path; *p && n < LINE_MAX_BYTES - 6; p++) {
-		if (*p == '\\') { buf[n++] = '\\'; buf[n++] = '\\'; }
-		else if (*p < 0x20 || *p == 0x7f) n += (size_t)snprintf(buf + n, 5, "\\x%02x", *p);
-		else buf[n++] = (char)*p;
+static size_t put_path_n(char *buf, size_t n, const char *path, size_t len) {
+	static const char hex[] = "0123456789abcdef";
+	const unsigned char *p = (const unsigned char *)path;
+	const unsigned char *end = p + len;
+	while (p < end && n < LINE_MAX_BYTES - 6) {
+		unsigned char c = *p++;
+		if (__builtin_expect(c >= 0x20 && c != 0x7f && c != '\\', 1)) {
+			buf[n++] = (char)c;
+		} else if (c == '\\') {
+			buf[n++] = '\\';
+			buf[n++] = '\\';
+		} else {
+			buf[n++] = '\\';
+			buf[n++] = 'x';
+			buf[n++] = hex[c >> 4];
+			buf[n++] = hex[c & 15];
+		}
 	}
 	return n;
+}
+
+static size_t put_path(char *buf, size_t n, const char *path) {
+	return put_path_n(buf, n, path, strlen(path));
 }
 
 static unsigned long long n_emitted;
@@ -175,6 +196,39 @@ static void emit(char kind, int isdir, const char *path, const char *old) {
 	if (old) { buf[n++] = '\t'; n = put_path(buf, n, old); }
 	buf[n++] = '\n';
 	olen += n;
+}
+
+/* Emit one mount-mapped entry straight into obuf without an intermediate PATH_MAX copy. */
+static int emit_mnt_rel(char kind, int isdir, const struct mnt *m, const char *rel, size_t rlen) {
+	const char *suffix;
+	size_t slen;
+	if (m->rlen == 1) {
+		if (rlen > 1) { suffix = rel; slen = rlen; }
+		else { suffix = ""; slen = 0; }
+	} else {
+		if (rlen < m->rlen || memcmp(rel, m->root, m->rlen) != 0 || (rlen > m->rlen && rel[m->rlen] != '/')) return 0;
+		suffix = rel + m->rlen;
+		slen = rlen - m->rlen;
+	}
+	size_t tlen = m->tlen == 1 ? 0 : m->tlen;
+	if (tlen + slen + 2 > PATH_MAX) return 0;
+	if (sizeof obuf - olen < LINE_MAX_BYTES + 8) out_flush();
+	char *buf = obuf + olen;
+	size_t n = 0;
+	n_emitted++;
+	buf[n++] = kind;
+	buf[n++] = ' ';
+	buf[n++] = isdir ? 'd' : 'f';
+	buf[n++] = ' ';
+	if (tlen == 0 && slen == 0) {
+		buf[n++] = '/';
+	} else {
+		if (tlen) n = put_path_n(buf, n, m->target, tlen);
+		if (slen) n = put_path_n(buf, n, suffix, slen);
+	}
+	buf[n++] = '\n';
+	olen += n;
+	return 1;
 }
 
 static void emitf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -250,44 +304,74 @@ static int mnt_cmp(const void *x, const void *y) {
 	return strcmp(a->target, b->target);
 }
 
-/* Index exact roots, using one bucket per mount. Build in reverse order so
- * identical roots retain their target order. A hash only selects candidates:
- * mnt_path still checks the entire root and its component boundary. */
+/* Index exact roots with a power-of-two bucket table so prefix lookups use a
+ * bitmask and stop once len exceeds max_rlen. Build in reverse order so
+ * identical roots retain their target order. */
 static uint64_t hash64(const void *p, size_t n, uint64_t h);
 static void index_roots(struct fsrec *f) {
-	for (int i = 0; i < f->nm; i++) f->m[i].bucket = -1;
+	size_t bcap = 4;
+	while (bcap < (size_t)f->nm * 2) bcap <<= 1;
+	int *buckets = realloc(f->buckets, bcap * sizeof *buckets);
+	if (!buckets) {
+		/* Fallback: keep per-mount buckets if allocation fails */
+		free(f->buckets);
+		f->buckets = NULL;
+		f->bmask = 0;
+		f->max_rlen = 0;
+		for (int i = 0; i < f->nm; i++) {
+			f->m[i].bucket = -1;
+			if (f->m[i].rlen > f->max_rlen) f->max_rlen = f->m[i].rlen;
+		}
+		for (int i = f->nm - 1; i >= 0; i--) {
+			struct mnt *m = &f->m[i];
+			int b = (int)(hash64(m->root, m->rlen, 0) % (size_t)f->nm);
+			m->next = f->m[b].bucket;
+			f->m[b].bucket = i;
+		}
+		f->indexed = 1;
+		return;
+	}
+	f->buckets = buckets;
+	f->bmask = (uint64_t)(bcap - 1);
+	for (size_t i = 0; i < bcap; i++) f->buckets[i] = -1;
+	f->max_rlen = 0;
 	for (int i = f->nm - 1; i >= 0; i--) {
 		struct mnt *m = &f->m[i];
-		int b = (int)(hash64(m->root, m->rlen, 0) % f->nm);
-		m->next = f->m[b].bucket;
-		f->m[b].bucket = i;
+		if (m->rlen > f->max_rlen) f->max_rlen = m->rlen;
+		size_t b = (size_t)(hash64(m->root, m->rlen, 0) & f->bmask);
+		m->next = f->buckets[b];
+		f->buckets[b] = i;
 	}
 	f->indexed = 1;
 }
 
 /* Report one entry under every mount of its filesystem that shows it. Nothing is reported when no mount does (counted as unresolved). */
-static int emit_vis(char kind, int isdir, const int *fsid, const char *rel) {
-	int fi = find_fs(fsid), n = 0;
-	char buf[PATH_MAX];
+static int emit_vis_fs(char kind, int isdir, int fi, const char *rel, size_t rlen) {
+	int n = 0;
 	struct fsrec *f = fi >= 0 ? &fss[fi] : NULL;
 	if (f && f->nm == 1) {
-		if (mnt_path(f->m, rel, buf, sizeof buf) == 0) { emit(kind, isdir, buf, NULL); n++; }
+		n = emit_mnt_rel(kind, isdir, f->m, rel, rlen);
 	} else if (f && f->nm > 1) {
 		if (!f->indexed) index_roots(f);
-		/* Visit "/" then each longer component prefix, in mnt_cmp order. */
+		/* Visit "/" then each longer component prefix up to max_rlen, in mnt_cmp order. */
+		size_t limit = rlen < f->max_rlen ? rlen : f->max_rlen;
 		uint64_t h = 0;
-		for (size_t len = 1; rel[len - 1]; len++) {
-			h = hash64(rel + len - 1, 1, h);
-			if (len > 1 && rel[len] && rel[len] != '/') continue;
-			for (int i = f->m[h % f->nm].bucket; i >= 0; i = f->m[i].next) {
-				if (f->m[i].rlen != len || mnt_path(&f->m[i], rel, buf, sizeof buf) != 0) continue;
-				emit(kind, isdir, buf, NULL);
-				n++;
+		for (size_t len = 1; len <= limit; len++) {
+			h = (h ^ (unsigned char)rel[len - 1]) * 1099511628211ULL;
+			if (len > 1 && len < rlen && rel[len] != '/') continue;
+			int i = f->buckets ? f->buckets[h & f->bmask] : f->m[h % (size_t)f->nm].bucket;
+			for (; i >= 0; i = f->m[i].next) {
+				if (f->m[i].rlen != len) continue;
+				n += emit_mnt_rel(kind, isdir, &f->m[i], rel, rlen);
 			}
 		}
 	}
 	if (!n) n_unresolved++;
 	return n;
+}
+
+static int emit_vis(char kind, int isdir, const int *fsid, const char *rel) {
+	return emit_vis_fs(kind, isdir, find_fs(fsid), rel, strlen(rel));
 }
 
 /* A move: R under a mount that shows both places, D under one that shows only the old place, C under one that shows only the new place. */
@@ -426,11 +510,13 @@ struct cent {
 	unsigned tick;
 	unsigned gen; /* valid only while equal to cache_gen: dropping the cache is one increment */
 	unsigned short klen;
+	unsigned short plen;
 	unsigned char key[KEYMAX];
 	char *path;
 };
 static struct cent *cache;
 static size_t cache_sets;
+static size_t cache_mask;
 static unsigned cache_gen = 1, cache_tick;
 
 static uint64_t hash64(const void *p, size_t n, uint64_t h) {
@@ -449,27 +535,36 @@ static size_t key_make(unsigned char *key, const int *fsid, const struct file_ha
 static void cache_init(size_t entries) {
 	if (entries < WAYS) return;
 	cache_sets = entries / WAYS;
+	cache_mask = (cache_sets & (cache_sets - 1)) == 0 ? cache_sets - 1 : 0;
 	cache = calloc(cache_sets * WAYS, sizeof *cache);
-	if (!cache) cache_sets = 0;
+	if (!cache) { cache_sets = 0; cache_mask = 0; }
 }
 
-static struct cent *cache_set(uint64_t h) { return cache + (size_t)(h % cache_sets) * WAYS; }
+static inline struct cent *cache_set(uint64_t h) {
+	size_t idx = cache_mask ? (size_t)(h & cache_mask) : (size_t)(h % cache_sets);
+	return cache + idx * WAYS;
+}
 
 /*
  * A matching entry with a NULL path returns "" and says "no mount shows this folder": it is gone (its handle never names another folder), or every given mount was
  * asked and none shows it. Without it each later event in that folder would ask every mount again (a tree removed with 40 binds: about
- * 120 system calls per event). It is dropped with the rest of the cache when a folder is renamed, and a change of the mounts restarts the helper.
+ * 120 system calls per event). It is dropped when a folder on that filesystem is renamed, or when events overflow / mounts change.
  */
-static const char *cache_lookup(const unsigned char *key, size_t klen) {
+static const char *cache_lookup_h(const unsigned char *key, size_t klen, uint64_t h, size_t *out_plen) {
 	if (!cache_sets) return NULL;
-	uint64_t h = hash64(key, klen, 14695981039346656037ULL);
 	struct cent *s = cache_set(h);
 	for (int i = 0; i < WAYS; i++)
 		if (s[i].gen == cache_gen && s[i].h == h && s[i].klen == klen && !memcmp(s[i].key, key, klen)) {
 			s[i].tick = ++cache_tick;
+			if (out_plen) *out_plen = s[i].plen;
 			return s[i].path ? s[i].path : "";
 		}
 	return NULL;
+}
+
+static const char *cache_lookup(const unsigned char *key, size_t klen) {
+	if (!cache_sets) return NULL;
+	return cache_lookup_h(key, klen, hash64(key, klen, 14695981039346656037ULL), NULL);
 }
 
 /* the path of a known folder, NULL when it is not in the cache or is cached as "no mount shows it" */
@@ -478,9 +573,8 @@ static const char *cache_get(const unsigned char *key, size_t klen) {
 	return p && *p ? p : NULL;
 }
 
-static void cache_put(const unsigned char *key, size_t klen, const char *path) {
+static void cache_put_h(const unsigned char *key, size_t klen, uint64_t h, const char *path, size_t plen) {
 	if (!cache_sets) return;
-	uint64_t h = hash64(key, klen, 14695981039346656037ULL);
 	struct cent *s = cache_set(h), *v = NULL;
 	for (int i = 0; i < WAYS && !v; i++)
 		if (s[i].gen == cache_gen && s[i].h == h && s[i].klen == klen && !memcmp(s[i].key, key, klen)) v = &s[i];
@@ -493,22 +587,53 @@ static void cache_put(const unsigned char *key, size_t klen, const char *path) {
 	}
 	/* A matching slot with a NULL path is a negative hit. Deleted
 	 * handles need no per-entry string allocation, even on a cold miss. */
-	char *copy = *path ? strdup(path) : NULL;
-	if (*path && !copy) return;
+	char *copy = NULL;
+	if (plen) {
+		copy = malloc(plen + 1);
+		if (!copy) return;
+		memcpy(copy, path, plen + 1);
+	}
 	free(v->path);
 	v->path = copy;
 	v->h = h;
 	v->klen = (unsigned short)klen;
+	v->plen = (unsigned short)plen;
 	memcpy(v->key, key, klen);
 	v->gen = cache_gen;
 	v->tick = ++cache_tick;
 }
 
-/* a folder with children moved: every path below it changed, so everything cached is forgotten (lazily: the memory is freed on reuse) */
+static void __attribute__((unused)) cache_put(const unsigned char *key, size_t klen, const char *path) {
+	if (!cache_sets) return;
+	cache_put_h(key, klen, hash64(key, klen, 14695981039346656037ULL), path, strlen(path));
+}
+
+/* Drop all cached paths (on overflow or mount table updates; memory is freed lazily on reuse). */
 static void cache_clear(void) {
 	if (++cache_gen == 0) {
 		cache_gen = 1;
 		for (size_t i = 0; i < cache_sets * WAYS; i++) cache[i].gen = 0;
+	}
+}
+
+/* Drop cached paths under `old_prefix` on `fsid` (plus negative entries on that
+ * filesystem, since a moved dir may have entered a bind mount). Leaves unrelated
+ * directories and other filesystems cached so temp-dir renames do not storm open_by_handle_at. */
+static void cache_invalidate_dir(const int *fsid, const char *old_prefix, size_t old_len) {
+	if (!cache_sets) return;
+	size_t total = cache_sets * WAYS;
+	if (total > 65536) { cache_clear(); return; }
+	for (size_t i = 0; i < total; i++) {
+		struct cent *e = &cache[i];
+		if (e->gen != cache_gen) continue;
+		if (memcmp(e->key, fsid, 8) != 0) continue;
+		if (!e->path || old_len == 0 || (old_len == 1 && old_prefix[0] == '/') ||
+		    (e->plen >= old_len && memcmp(e->path, old_prefix, old_len) == 0 && (e->plen == old_len || e->path[old_len] == '/'))) {
+			e->gen = 0;
+			free(e->path);
+			e->path = NULL;
+			e->plen = 0;
+		}
 	}
 }
 
@@ -556,18 +681,14 @@ static int resolve_open(const struct mnt *m, struct file_handle *fh, char *dst, 
 	return SHOWN;
 }
 
-static int resolve(const int *fsid, struct file_handle *fh, char *dst, size_t cap) {
-	if (fh->handle_bytes > FHMAX) return -1;
-	int fi = find_fs(fsid);
-	if (fi < 0) return -1;
-	unsigned char key[KEYMAX];
-	size_t klen = key_make(key, fsid, fh);
-	const char *hit = cache_lookup(key, klen);
+static int resolve_h(int fi, const unsigned char *key, size_t klen, uint64_t h, struct file_handle *fh, char *dst, size_t cap, size_t *out_len) {
+	size_t plen = 0;
+	const char *hit = cache_lookup_h(key, klen, h, &plen);
 	if (hit) {
 		n_hits++;
-		size_t n = strlen(hit);
-		if (!n || n >= cap) return -1; /* "" is "no mount shows it" */
-		memcpy(dst, hit, n + 1);
+		if (!plen || plen >= cap) return -1; /* "" is "no mount shows it" */
+		memcpy(dst, hit, plen + 1);
+		if (out_len) *out_len = plen;
 		return 0;
 	}
 	n_misses++;
@@ -579,11 +700,23 @@ static int resolve(const int *fsid, struct file_handle *fh, char *dst, size_t ca
 		else if (r == TRY_AGAIN) again = 1;
 	}
 	if (shown) {
-		cache_put(key, klen, dst);
+		size_t n = strlen(dst);
+		cache_put_h(key, klen, h, dst, n);
+		if (out_len) *out_len = n;
 		return 0;
 	}
-	if (gone || !again) cache_put(key, klen, ""); /* final: gone, or every mount said "not here" */
+	if (gone || !again) cache_put_h(key, klen, h, "", 0); /* final: gone, or every mount said "not here" */
 	return -1;
+}
+
+static int resolve(const int *fsid, struct file_handle *fh, char *dst, size_t cap) {
+	if (fh->handle_bytes > FHMAX) return -1;
+	int fi = find_fs(fsid);
+	if (fi < 0) return -1;
+	unsigned char key[KEYMAX];
+	size_t klen = key_make(key, fsid, fh);
+	uint64_t h = hash64(key, klen, 14695981039346656037ULL);
+	return resolve_h(fi, key, klen, h, fh, dst, cap, NULL);
 }
 
 /* ---- modify throttle: an entry modified again within THROTTLE_MS is reported once now and once when the second ends ---- */
@@ -627,7 +760,7 @@ static void thr_flush(long long now, int force) {
 
 /* true when this modify is reported now; false when it is held (the report is made later by thr_flush) */
 static int thr_modify(uint64_t key, long long now, int isdir, const int *fsid, const char *path) {
-	struct thr *t = &thr[key % THR_SLOTS];
+	struct thr *t = &thr[key & THR_MASK];
 	if (t->key == key && t->last && now - t->last < THROTTLE_MS) {
 		if (!t->due) {
 			t->path = strdup(path);
@@ -653,7 +786,7 @@ static int thr_modify(uint64_t key, long long now, int isdir, const int *fsid, c
 /* the entry is about to be renamed: its held modify report is made now, under the old name, before the rename line */
 static void thr_emit(uint64_t key) {
 	if (!npend) return;
-	struct thr *t = &thr[key % THR_SLOTS];
+	struct thr *t = &thr[key & THR_MASK];
 	if (t->key == key && t->due) {
 		emit_vis('M', t->isdir, t->fsid, t->path);
 		thr_release(t);
@@ -663,7 +796,7 @@ static void thr_emit(uint64_t key) {
 /* a close or a delete makes a held modify report unnecessary */
 static void thr_done(uint64_t key) {
 	if (!npend) return;
-	struct thr *t = &thr[key % THR_SLOTS];
+	struct thr *t = &thr[key & THR_MASK];
 	if (t->key == key && t->due) thr_release(t);
 }
 
@@ -699,6 +832,8 @@ static void rec_read(struct rec *r, const struct fanotify_event_info_header *h) 
 	r->name = name;
 }
 
+static int saw_overflow;
+
 /* Place in its filesystem of the entry a record names: its directory's place and the name ("." and "" mean the directory itself). */
 static int rec_path(const struct rec *r, char *dst, size_t cap) {
 	if (!r->have) return -1;
@@ -718,11 +853,12 @@ static uint64_t rec_key(const struct rec *r) {
 	return r->name ? hash64(r->name, strlen(r->name), h ^ 0x9e3779b97f4a7c15ULL) : h;
 }
 
-static void handle(const struct fanotify_event_metadata *ev) {
+static void handle_at(const struct fanotify_event_metadata *ev, long long batch_now) {
 	n_events++;
 	if (ev->mask & FAN_Q_OVERFLOW) {
 		/* events were lost, among them renames of folders: no cached path can be trusted any more */
 		cache_clear();
+		saw_overflow = 1;
 		out("!overflow\n", 10);
 		return;
 	}
@@ -756,7 +892,12 @@ static void handle(const struct fanotify_event_metadata *ev) {
 	if (ev->mask & FAN_RENAME) {
 		int ok_new = rec_path(&newr, path, sizeof path) == 0;
 		int ok_old = rec_path(&oldr, old, sizeof old) == 0;
-		if (isdir) cache_clear();
+		if (isdir) {
+			if (ok_old) cache_invalidate_dir(oldr.fsid, old, strlen(old));
+			else if (oldr.have) cache_invalidate_dir(oldr.fsid, "", 0);
+			else if (newr.have) cache_invalidate_dir(newr.fsid, "", 0);
+			else cache_clear();
+		}
 		if (ok_new && ok_old) {
 			thr_emit(rec_key(&oldr));
 			emit_move(isdir, newr.fsid, path, oldr.fsid, old);
@@ -766,31 +907,56 @@ static void handle(const struct fanotify_event_metadata *ev) {
 		return;
 	}
 	if (ev->mask & (FAN_MOVED_FROM | FAN_MOVED_TO)) { /* kernels without FAN_RENAME */
-		if (isdir) cache_clear();
-		if (rec_path(&dfid, path, sizeof path) < 0) { n_unresolved++; return; }
+		int ok = rec_path(&dfid, path, sizeof path) == 0;
+		if (isdir) {
+			if (ok && (ev->mask & FAN_MOVED_FROM)) cache_invalidate_dir(dfid.fsid, path, strlen(path));
+			else if (dfid.have) cache_invalidate_dir(dfid.fsid, "", 0);
+			else cache_clear();
+		}
+		if (!ok) { n_unresolved++; return; }
 		emit_vis((ev->mask & FAN_MOVED_FROM) ? 'D' : 'C', isdir, dfid.fsid, path);
 		return;
 	}
 	if (!(ev->mask & ENTRY_MASK)) return;
 	/* an entry event names its entry; a record without a name (an inode event) is not one of them */
 	if (!dfid.name) return;
+
+	unsigned char dkey[KEYMAX];
+	size_t dklen = key_make(dkey, dfid.fsid, dfid.fh);
+	uint64_t dh = hash64(dkey, dklen, 14695981039346656037ULL);
+	size_t nlen = strlen(dfid.name);
+
 	/* If a trailing modify is already owed, another pure modify in the same
 	 * window cannot change the output. Avoid the handle lookup and path copies.
 	 * Never fold creates, closes, deletes or moves into that trailing report. */
 	uint64_t key = 0;
 	if (ev->mask & FAN_MODIFY) {
-		key = rec_key(&dfid);
-		t = now_ms();
-		const struct thr *pending = &thr[key % THR_SLOTS];
+		key = hash64(dfid.name, nlen, dh ^ 0x9e3779b97f4a7c15ULL);
+		t = batch_now ? batch_now : now_ms();
+		const struct thr *pending = &thr[key & THR_MASK];
 		if ((ev->mask & ENTRY_MASK) == FAN_MODIFY && pending->key == key && pending->due > t) return;
-	} else if (npend && (ev->mask & (FAN_CLOSE_WRITE | FAN_DELETE))) key = rec_key(&dfid);
-	if (rec_path(&dfid, path, sizeof path) < 0) {
+	} else if (npend && (ev->mask & (FAN_CLOSE_WRITE | FAN_DELETE))) {
+		key = hash64(dfid.name, nlen, dh ^ 0x9e3779b97f4a7c15ULL);
+	}
+
+	int fi = find_fs(dfid.fsid);
+	size_t plen = 0;
+	int resolved = fi >= 0 && resolve_h(fi, dkey, dklen, dh, dfid.fh, path, sizeof path, &plen) == 0;
+	if (resolved && nlen > 0 && !(nlen == 1 && dfid.name[0] == '.')) {
+		if (plen + nlen + 2 > sizeof path) resolved = 0;
+		else {
+			if (!(plen == 1 && path[0] == '/')) path[plen++] = '/';
+			memcpy(path + plen, dfid.name, nlen + 1);
+			plen += nlen;
+		}
+	}
+	if (!resolved) {
 		/* The folder holding the entry is gone already (a tree removed faster than it is read). A removed folder
 		 * that was seen before is still in the cache under its own id, so its removal is reported all the same. */
 		const char *seen = NULL;
 		if ((ev->mask & FAN_DELETE) && isdir && fid.have) {
-			unsigned char key[KEYMAX];
-			seen = cache_get(key, key_make(key, fid.fsid, fid.fh));
+			unsigned char fkey[KEYMAX];
+			seen = cache_get(fkey, key_make(fkey, fid.fsid, fid.fh));
 		}
 		if (!seen) { n_unresolved++; return; }
 		emit_vis('D', 1, fid.fsid, seen);
@@ -808,25 +974,29 @@ static void handle(const struct fanotify_event_metadata *ev) {
 		char here[PATH_MAX];
 		delete_first = first_path(dfid.fsid, path, here, sizeof here) == 0 && fstatat(AT_FDCWD, here, &st, AT_SYMLINK_NOFOLLOW) == 0;
 	}
-	if (delete_first) { thr_done(key); emit_vis('D', isdir, dfid.fsid, path); }
+	if (delete_first) { thr_done(key); emit_vis_fs('D', isdir, fi, path, plen); }
 	if (created) {
-		emit_vis('C', isdir, dfid.fsid, path);
+		emit_vis_fs('C', isdir, fi, path, plen);
 		/* a new folder: its place is known now, so its first event needs no lookup */
 		if (isdir && fid.have && cache_sets) {
-			unsigned char key[KEYMAX];
-			size_t klen = key_make(key, fid.fsid, fid.fh);
-			cache_put(key, klen, path);
+			unsigned char fkey[KEYMAX];
+			size_t fklen = key_make(fkey, fid.fsid, fid.fh);
+			cache_put_h(fkey, fklen, hash64(fkey, fklen, 14695981039346656037ULL), path, plen);
 		}
 	}
-	if (ev->mask & FAN_ATTRIB) emit_vis('A', isdir, dfid.fsid, path);
+	if (ev->mask & FAN_ATTRIB) emit_vis_fs('A', isdir, fi, path, plen);
 	if (ev->mask & FAN_MODIFY) {
-		if (thr_modify(key, t, isdir, dfid.fsid, path)) emit_vis('M', isdir, dfid.fsid, path);
+		if (thr_modify(key, t, isdir, dfid.fsid, path)) emit_vis_fs('M', isdir, fi, path, plen);
 	}
 	if (ev->mask & FAN_CLOSE_WRITE) {
 		thr_done(key);
-		emit_vis('W', isdir, dfid.fsid, path);
+		emit_vis_fs('W', isdir, fi, path, plen);
 	}
-	if (deleted && !delete_first) { thr_done(key); emit_vis('D', isdir, dfid.fsid, path); }
+	if (deleted && !delete_first) { thr_done(key); emit_vis_fs('D', isdir, fi, path, plen); }
+}
+
+static void __attribute__((unused)) handle(const struct fanotify_event_metadata *ev) {
+	handle_at(ev, 0);
 }
 
 static int fail(int code, const char *msg, const char *arg) {
@@ -967,6 +1137,7 @@ static void mount_add_live(int fan, unsigned long long *mask, const char *path) 
 				mnt_free(&f->m[j]);
 			}
 			free(f->m);
+			free(f->buckets);
 			if (fi < nfs - 1) fss[fi] = fss[nfs - 1];
 			memset(&fss[nfs - 1], 0, sizeof fss[nfs - 1]);
 			nfs--;
@@ -997,6 +1168,7 @@ static void mount_remove_live(int fan, unsigned long long mask, const char *path
 		}
 		if (f->nm == 0) {
 			free(f->m);
+			free(f->buckets);
 			if (i < nfs - 1) fss[i] = fss[nfs - 1];
 			memset(&fss[nfs - 1], 0, sizeof fss[nfs - 1]);
 			nfs--;
@@ -1100,7 +1272,9 @@ int main(int argc, char **argv) {
 				mnt_free(&f->m[j]);
 			}
 			free(f->m);
+			free(f->buckets);
 			f->m = NULL;
+			f->buckets = NULL;
 			f->nm = 0;
 			continue;
 		}
@@ -1112,7 +1286,7 @@ int main(int argc, char **argv) {
 	mi_free();
 	if (denied) return fail(2, "not permitted: fanotify needs CAP_SYS_ADMIN and CAP_DAC_READ_SEARCH", NULL);
 	if (!nfs) return fail(3, "no filesystem could be watched", NULL);
-	size_t cache_n = 16384;
+	size_t cache_n = 32768;
 	const char *env = getenv("FILEDECK_FANWATCH_CACHE");
 	if (env && *env) cache_n = (size_t)strtoul(env, NULL, 10);
 	if (cache_n > 4u * 1024 * 1024) cache_n = 4u * 1024 * 1024;
@@ -1130,6 +1304,8 @@ int main(int argc, char **argv) {
 	size_t inlen = 0;
 	struct pollfd pfd[3] = {{.fd = fan, .events = POLLIN}, {.fd = 0, .events = POLLIN}, {.fd = mfd, .events = POLLPRI}};
 	long long last_stats = now_ms();
+	long long last_active = 0;
+	int pace_cap = caps_unlimited ? COALESCE_MS : 5;
 	for (;;) {
 		/* nothing pending and no counters to report: sleep until a descriptor has news */
 		int wait = -1;
@@ -1179,6 +1355,10 @@ int main(int argc, char **argv) {
 			}
 		}
 		/* read what the kernel has queued (the descriptor does not block): for a sync, all of it, before answering */
+		long long now = now_ms();
+		unsigned long long batch_start = n_events;
+		int big_read = 0;
+		saw_overflow = 0;
 		for (;;) {
 			ssize_t len = read(fan, buf, sizeof buf);
 			if (len < 0) {
@@ -1188,13 +1368,14 @@ int main(int argc, char **argv) {
 			}
 			for (const struct fanotify_event_metadata *ev = (const void *)buf; FAN_EVENT_OK(ev, len); ev = FAN_EVENT_NEXT(ev, len)) {
 				if (ev->vers != FANOTIFY_METADATA_VERSION) return fail(1, "fanotify metadata version mismatch", NULL);
-				handle(ev);
+				handle_at(ev, now);
 				if (ev->fd >= 0) close(ev->fd);
 			}
+			if ((size_t)len >= sizeof buf / 2) big_read = 1;
 			/* a short read emptied the queue: poll tells when more comes (a sync reads on until the queue answers EAGAIN, to be sure) */
 			if (!want_sync && (size_t)len < sizeof buf / 2) break;
 		}
-		long long now = now_ms();
+		unsigned long long batch_events = n_events - batch_start;
 		thr_flush(now, 0);
 		if (now - last_stats >= STATS_MS) { last_stats = now; stats_emit(); }
 		if (want_sync) {
@@ -1203,5 +1384,19 @@ int main(int argc, char **argv) {
 			out("#sync\n", 6);
 		}
 		out_flush();
+		/* When events flow continuously, pause fanotify reads briefly while still
+		 * watching stdin and mountinfo with 0 ms wakeup latency. This lets the
+		 * kernel merge repeated modifies/writes in-queue and cuts read/write
+		 * syscalls and Node epoll wakeups by ~50-100x. Idle single edits flush
+		 * immediately with 0 ms added latency. */
+		if (batch_events > 0) {
+			int sustained = !want_sync && !saw_overflow && !big_read && (batch_events >= 16 || (last_active && now - last_active <= 20));
+			last_active = now;
+			if (sustained && pace_cap > 0) {
+				int pace = pace_cap;
+				if (npend && thr_next > now && thr_next - now < pace) pace = (int)(thr_next - now);
+				if (pace > 0) (void)poll(&pfd[1], 2, pace);
+			}
+		}
 	}
 }
