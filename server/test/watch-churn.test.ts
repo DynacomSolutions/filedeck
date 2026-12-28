@@ -913,3 +913,26 @@ test("WatchChurn take() respects settleMs=15000 for cold batching without delayi
   assert.deepEqual(q.take(16_149, false, true).paths, []);
   assert.deepEqual(q.take(16_150, false, true).paths.sort(), ["/second", "/third"]);
 });
+
+test("WatchChurn trickle promotion does not heat ancestor folders for one-off edits", () => {
+  const q = new WatchChurn(60_000, 2000);
+  for (let sec = 0; sec < 30; sec++) {
+    q.observe("/ws/proj/src/a", sec * 1000);
+    q.take(sec * 1000);
+  }
+  // One-off edit in parent folder immediately after child trickle stays responsive at 150 ms.
+  q.observe("/ws/proj", 30_000);
+  assert.deepEqual(q.take(30_150).paths, ["/ws/proj"]);
+});
+
+test("WatchChurn compact() hysteresis stops before collapsing an ancestor of the quiet path", () => {
+  const q = new WatchChurn(60_000, 100);
+  for (let i = 0; i < 10; i++) q.observe(`/g/d${i}`, 1000);
+  for (let i = 0; i < 90; i++) q.observe(`/w/d${i}`, i < 45 ? 1000 : 2000);
+  assert.equal(q.queue.size, 100);
+  q.observe("/w/quiet/home", 2000);
+  assert.equal(q.queue.size, 92);
+  assert.equal(q.queue.has("/w"), false, "compact hysteresis must not collapse ancestor /w once under capacity");
+  assert.equal(q.queue.has("/g"), true);
+  assert.ok(q.take(2200).paths.includes("/w/quiet/home"), "quiet /w/quiet/home must stay live");
+});

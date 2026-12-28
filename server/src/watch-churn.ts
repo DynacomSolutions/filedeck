@@ -56,7 +56,7 @@ export class WatchChurn {
     if (elapsed > WINDOWS[0]!) this.slowUntil = now + SECOND;
   }
 
-  private sample(p: string, now: number, count = 1) {
+  private sample(p: string, now: number, count = 1, promote = true) {
     let rate = this.rates.get(p);
     if (!rate) {
       if (this.rates.size >= this.capacity) this.rates.delete(this.rates.keys().next().value!);
@@ -64,18 +64,24 @@ export class WatchChurn {
       this.rates.set(p, rate);
     }
     if (now < rate.start || now - rate.start >= SECOND) {
-      const quiet = Math.floor(Math.abs(now - rate.last) / SECOND);
-      if (quiet >= 2 || now < rate.last) {
-        // Decay cleanly once the path has been quiet for at least 2 s.
+      if (!promote) {
+        const elapsed = Math.max(1, Math.floor(Math.abs(now - rate.start) / SECOND));
         rate.streak = 0;
-        rate.level = Math.max(0, rate.level - Math.max(quiet, 1));
+        rate.level = Math.max(0, rate.level - elapsed);
       } else {
-        // Promote repeatedly-active paths across consecutive windows so
-        // persistent 1-3 ev/s trickles back off instead of staying at level 0.
-        rate.streak++;
-        if (rate.streak >= TRICKLE_PROMOTE) {
-          rate.level = Math.min(WINDOWS.length - 1, rate.level + 1);
+        const quiet = Math.floor(Math.abs(now - rate.last) / SECOND);
+        if (quiet >= 2 || now < rate.last) {
+          // Decay cleanly once the path has been quiet for at least 2 s.
           rate.streak = 0;
+          rate.level = Math.max(0, rate.level - Math.max(quiet, 1));
+        } else {
+          // Promote repeatedly-active paths across consecutive windows so
+          // persistent 1-3 ev/s trickles back off instead of staying at level 0.
+          rate.streak++;
+          if (rate.streak >= TRICKLE_PROMOTE) {
+            rate.level = Math.min(WINDOWS.length - 1, rate.level + 1);
+            rate.streak = 0;
+          }
         }
       }
       rate.events = 0;
@@ -175,7 +181,7 @@ export class WatchChurn {
     for (let i = 0; i < maxIters && this.queue.size > target; i++) {
       const before = this.queue.size;
       const root = this.heaviestRoot(exclude);
-      if (root === "/" && this.queue.size <= this.capacity) break;
+      if (this.queue.size <= this.capacity && within(exclude, root)) break;
       const rate = this.hot.get(root) ?? this.rates.get(root) ?? { start: now, last: now, events: HOT + 1, level: 3, streak: 0 };
       rate.last = now;
       rate.level = Math.max(rate.level, 3);
@@ -297,7 +303,7 @@ export class WatchChurn {
     let firstAnc = true;
     for (let p = path; p; p = parent(p)) {
       const inc = p === path || firstAnc ? count : 1;
-      const rate = p === path ? leaf : this.sample(p, now, inc);
+      const rate = p === path ? leaf : this.sample(p, now, inc, false);
       if (rate.events <= HOT) {
         if (p !== path) {
           if (firstAnc) {
