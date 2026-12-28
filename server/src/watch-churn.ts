@@ -55,7 +55,7 @@ export class WatchChurn {
     if (elapsed > WINDOWS[0]!) this.slowUntil = now + SECOND;
   }
 
-  private sample(p: string, now: number) {
+  private sample(p: string, now: number, count = 1) {
     let rate = this.rates.get(p);
     if (!rate) {
       if (this.rates.size >= this.capacity) this.rates.delete(this.rates.keys().next().value!);
@@ -71,7 +71,7 @@ export class WatchChurn {
       rate.start = now;
     }
     rate.last = now;
-    const n = ++rate.events;
+    const n = (rate.events += count);
     const level = n > HOT * 2 ? 4 : n > HOT ? 3 : n >= 16 ? 2 : n >= 4 ? 1 : 0;
     rate.level = Math.max(rate.level, level);
     return rate;
@@ -168,73 +168,110 @@ export class WatchChurn {
     this.put(root, now, rate.level, true, undefined, true);
   }
 
-  observe(path: string, now: number) {
-    const cached = this.routes.get(path);
-    // Re-evaluate from the leaf after a quiet period or promotion.
-    const last = cached === undefined ? undefined : this.hot.get(cached)?.last;
-    const start = last !== undefined && now >= last && now - last < SECOND ? cached! : path;
-    for (let p = start; p; p = parent(p)) {
-      const r = this.hot.get(p);
-      if (r && now >= r.last && now - r.last < SECOND) {
-        // Measure the hot stream in windows too. A trickle that never
-        // quite pauses for a second must still let the folder cool.
-        if (now - r.start >= SECOND) {
-          if (r.events < 4) {
-            this.hot.delete(p);
-            this.rates.delete(p);
-            const pending = this.queue.get(p);
-            if (pending) return this.include(pending, path);
-            break;
-          }
-          r.start = now;
-          r.events = 0;
-        }
-        if (start !== cached && this.routes.size < this.capacity) this.routes.set(path, p);
-        r.last = now;
-        if (++r.events > HOT * 2) r.level = 4;
-        this.put(p, now, r.level, true, path);
-        return;
-      }
-      if (r) this.hot.delete(p);
-      const queued = this.queue.get(p);
-      if (queued?.tree) return this.include(queued, path);
-    }
-    if (path !== "/") {
-      const rootHot = this.hot.get("/");
-      if (rootHot && now >= rootHot.last && now - rootHot.last < SECOND) {
-        if (now - rootHot.start >= SECOND) {
-          if (rootHot.events < 4) {
-            this.hot.delete("/");
-            this.rates.delete("/");
-            const pending = this.queue.get("/");
-            if (pending) return this.include(pending, path);
+  observe(path: string, now: number, count = 1) {
+    if (this.hot.size || this.queue.size) {
+      let cooled = false;
+      const cached = this.routes.get(path);
+      if (cached !== undefined) {
+        const r = this.hot.get(cached);
+        if (r && now >= r.last && now - r.last < SECOND) {
+          if (now - r.start >= SECOND) {
+            if (r.events < 4) {
+              this.hot.delete(cached);
+              this.rates.delete(cached);
+              const pending = this.queue.get(cached);
+              if (pending) return this.include(pending, path);
+              cooled = true;
+            } else {
+              r.start = now;
+              r.events = count;
+              r.last = now;
+              if (r.events > HOT * 2) r.level = 4;
+              this.put(cached, now, r.level, true, path);
+              return;
+            }
           } else {
-            rootHot.start = now;
-            rootHot.events = 0;
+            r.last = now;
+            if ((r.events += count) > HOT * 2) r.level = 4;
+            this.put(cached, now, r.level, true, path);
+            return;
+          }
+        }
+      }
+      if (!cooled) {
+        for (let p = path; p; p = parent(p)) {
+          const r = this.hot.get(p);
+          if (r && now >= r.last && now - r.last < SECOND) {
+            // Measure the hot stream in windows too. A trickle that never
+            // quite pauses for a second must still let the folder cool.
+            if (now - r.start >= SECOND) {
+              if (r.events < 4) {
+                this.hot.delete(p);
+                this.rates.delete(p);
+                const pending = this.queue.get(p);
+                if (pending) return this.include(pending, path);
+                break;
+              }
+              r.start = now;
+              r.events = 0;
+            }
+            if (this.routes.size < this.capacity) this.routes.set(path, p);
+            r.last = now;
+            if ((r.events += count) > HOT * 2) r.level = 4;
+            this.put(p, now, r.level, true, path);
+            return;
+          }
+          if (r) this.hot.delete(p);
+          const queued = this.queue.get(p);
+          if (queued?.tree) return this.include(queued, path);
+        }
+      }
+      if (path !== "/") {
+        const rootHot = this.hot.get("/");
+        if (rootHot && now >= rootHot.last && now - rootHot.last < SECOND) {
+          if (now - rootHot.start >= SECOND) {
+            if (rootHot.events < 4) {
+              this.hot.delete("/");
+              this.rates.delete("/");
+              const pending = this.queue.get("/");
+              if (pending) return this.include(pending, path);
+            } else {
+              rootHot.start = now;
+              rootHot.events = 0;
+              rootHot.last = now;
+              if ((rootHot.events += count) > HOT * 2) rootHot.level = 4;
+              this.put("/", now, rootHot.level, true, path, true);
+              return;
+            }
+          } else {
             rootHot.last = now;
-            if (++rootHot.events > HOT * 2) rootHot.level = 4;
+            if ((rootHot.events += count) > HOT * 2) rootHot.level = 4;
             this.put("/", now, rootHot.level, true, path, true);
             return;
           }
-        } else {
-          rootHot.last = now;
-          if (++rootHot.events > HOT * 2) rootHot.level = 4;
-          this.put("/", now, rootHot.level, true, path, true);
-          return;
-        }
-      } else if (rootHot) this.hot.delete("/");
-      const all = this.queue.get("/");
-      if (all?.tree) return this.include(all, path);
+        } else if (rootHot) this.hot.delete("/");
+        const all = this.queue.get("/");
+        if (all?.tree) return this.include(all, path);
+      }
     }
-    const leaf = this.sample(path, now);
+    const leaf = this.sample(path, now, count);
     // Count each direct change at its parent. Further up, count a branch
     // only when it first becomes active this second. A hundred output files
     // in a single build must not throttle its workspace, while a hundred
     // different build directories need a common checkpoint.
+    let firstAnc = true;
     for (let p = path; p; p = parent(p)) {
-      const rate = p === path ? leaf : this.sample(p, now);
+      const inc = p === path || firstAnc ? count : 1;
+      const rate = p === path ? leaf : this.sample(p, now, inc);
       if (rate.events <= HOT) {
-        if (p !== path && rate.events > 1) break;
+        if (p !== path) {
+          if (firstAnc) {
+            firstAnc = false;
+            if (rate.events > count) break;
+          } else if (rate.events > 1) {
+            break;
+          }
+        }
         continue;
       }
       if (this.hot.size >= this.capacity) this.hot.delete(this.hot.keys().next().value!);

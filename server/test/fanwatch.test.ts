@@ -7,6 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { FanWatch as RealFanWatch, mapPath, unescapeLine, type HelperProc } from "../src/fanwatch.ts";
+import { EventBus } from "../src/events/bus.ts";
+import { Filter } from "../src/events/filter.ts";
 import { DatabaseSync } from "node:sqlite";
 import { SizeStore as RealSizeStore } from "../src/size-store.ts";
 import { trackTimers } from "./timer-probe.ts";
@@ -914,5 +916,42 @@ test("fanwatch: fallback restart without update=1 only marks changed mount roots
   assert.equal(s.proc.killed, true);
   assert.deepEqual(s.stale, ["/extra"], "unchanged / and /data are not marked stale by reconcileOnce");
   s.w.stop();
+  s.done();
+});
+
+test("fanwatch: mixed entry and move stdout chunk delivers both fast-path entries and tab-delimited moves", async () => {
+  const b = new EventBus({ node: "n1", journal: { dir: null } });
+  await b.whenServing();
+  const s = setup({ bus: b, settleMs: 20 });
+  await s.w.start();
+  s.proc.stdout.write("#ready 2\n");
+  await until(() => b.ready, 2000);
+  const sub = await b.subscribe(new Filter(), undefined, "socket");
+  const chunk =
+    `C f ${s.root}/data/a.txt\n` +
+    `W f ${s.root}/data/b.txt\n` +
+    `R f ${s.root}/data/moved.txt\t${s.root}/data/old.txt\n` +
+    `M f ${s.root}/data/c.txt\n`;
+  s.proc.stdout.write(chunk);
+  const got: { kind: string; path: string; from?: string }[] = [];
+  while (got.length < 4) {
+    const buf = await sub.nextChunk();
+    assert.ok(buf);
+    for (const line of buf.toString("utf8").trimEnd().split("\n")) {
+      const parsed = JSON.parse(line) as { kind: string; path: string; from?: string };
+      if (parsed.kind !== "ready") got.push(parsed);
+    }
+  }
+  assert.deepEqual(got.map((e) => [e.kind, e.path, e.from]), [
+    ["create", "/data/a.txt", undefined],
+    ["close_write", "/data/b.txt", undefined],
+    ["move", "/data/moved.txt", "/data/old.txt"],
+    ["modify", "/data/c.txt", undefined],
+  ]);
+  await until(() => s.calls.includes("/data"), 2000);
+  assert.ok(s.calls.includes("/data"));
+  sub.close();
+  s.w.stop();
+  await b.close();
   s.done();
 });
