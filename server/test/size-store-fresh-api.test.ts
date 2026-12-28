@@ -279,12 +279,6 @@ function quittingAgent(name: string, env: Record<string, string> = {}, dirs = 0)
   fs.writeFileSync(path.join(aux, "helper.sh"), `#!/bin/sh\necho '#ready 1'\nwhile sleep 0.02; do if [ -f ${quit} ]; then rm -f ${quit}; exit 1; fi; if [ -f ${w.ev} ]; then cat ${w.ev}; rm -f ${w.ev}; fi; done\n`, { mode: 0o755 });
   return { ...w, quit };
 }
-let lastStore: Any;
-const origLock = SizeStore.prototype.lock;
-SizeStore.prototype.lock = function (this: Any, ...a: Any[]) {
-  lastStore = this;
-  return (origLock as Any).apply(this, a);
-} as Any;
 
 for (const qs of ["fresh=1", "all=0"]) {
   test(`R1 the repeat (${qs}) after an overflow: the change is known only as a stale mark, and the answer says so`, async () => {
@@ -331,7 +325,7 @@ test("R3 a replay that cannot get the lock in time answers 202 done and keeps th
   assert.equal(first.status, 202);
   const id = (await jsonOf(first)).jobId;
   for (let i = 0; i < 7500 && (await jsonOf(await a.request(`/api/jobs/${id}`))).state !== "done"; i++) await sleep(20);
-  const rel = await lastStore.lock("/t"); // an overlapping walk holds the lock past the wait
+  const rel = await a.sizes.lock("/t"); // an overlapping walk holds the lock past the wait
   const second = await a.request(url);
   assert.equal(second.status, 202);
   assert.equal((await jsonOf(second)).jobId, id);

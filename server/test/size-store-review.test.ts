@@ -533,7 +533,7 @@ test("T1 a change made in the restart gap is answered with stale:true or with it
     return a;
   };
   const A = mk();
-  await sleep(300);
+  for (let i = 0; i < 100 && !A.sizes.covers("/t"); i++) await sleep(50);
   assert.equal((await A.request("/api/du?path=/t&depth=1&fresh=1")).status, 200);
   const a1 = (await (await A.request("/api/du?path=/t&depth=1")).json()) as Any;
   assert.deepEqual([a1.watched, a1.stale, a1.entries[0].bytes], [true, undefined, 3]);
