@@ -955,3 +955,59 @@ test("fanwatch: mixed entry and move stdout chunk delivers both fast-path entrie
   await b.close();
   s.done();
 });
+
+test("fanwatch: rapid #mounts bursts are coalesced into a single reconcile", async () => {
+  const stdinLines: string[] = [];
+  const s = setup({ reconcileDebounceMs: 60 });
+  s.proc.stdin = { write: (line: string) => void stdinLines.push(line) };
+  fs.mkdirSync(path.join(s.root, "extra"), { recursive: true });
+  await s.w.start();
+  s.w.line("#caps rename=1 target=1 unlimited=1 cache=16384 mounts=1 update=1");
+  s.w.line("#ready 2");
+  await sleep(40);
+
+  fs.appendFileSync(s.mounts, "/dev/c /extra ext4 rw 0 0\n");
+  // Emit a rapid burst of 10 #mounts signals inside the debounce window.
+  for (let i = 0; i < 10; i++) s.w.line("#mounts");
+  await until(() => stdinLines.length >= 1, 5000);
+  await sleep(100);
+  assert.deepEqual(stdinLines, [`add ${path.join(s.root, "extra")}\n`]);
+  assert.deepEqual(s.stale, ["/extra"]);
+  s.w.stop();
+  s.done();
+});
+
+test("fanwatch: one escaped or non-ASCII line in a stdout chunk does not break fast-path clean lines", async () => {
+  const b = new EventBus({ node: "n1", journal: { dir: null } });
+  await b.whenServing();
+  const s = setup({ bus: b, settleMs: 20 });
+  await s.w.start();
+  s.proc.stdout.write("#ready 2\n");
+  await until(() => b.ready, 2000);
+  const sub = await b.subscribe(new Filter(), undefined, "socket");
+  const chunk =
+    `C f ${s.root}/data/clean1.txt\n` +
+    `W f ${s.root}/data/café.txt\n` +
+    `M f ${s.root}/data/with\\\\slash\\x0a1.txt\n` +
+    `D f ${s.root}/data/clean2.txt\n`;
+  s.proc.stdout.write(chunk);
+  const got: { kind: string; path: string }[] = [];
+  while (got.length < 4) {
+    const buf = await sub.nextChunk();
+    assert.ok(buf);
+    for (const line of buf.toString("utf8").trimEnd().split("\n")) {
+      const parsed = JSON.parse(line) as { kind: string; path: string };
+      if (parsed.kind !== "ready") got.push(parsed);
+    }
+  }
+  assert.deepEqual(got.map((e) => [e.kind, e.path]), [
+    ["create", "/data/clean1.txt"],
+    ["close_write", "/data/café.txt"],
+    ["modify", "/data/with\\slash\n1.txt"],
+    ["delete", "/data/clean2.txt"],
+  ]);
+  sub.close();
+  s.w.stop();
+  await b.close();
+  s.done();
+});

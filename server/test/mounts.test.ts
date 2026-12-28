@@ -5,7 +5,7 @@ import promises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { loadConfig } from "../src/config.ts";
-import { countMountExclusions, listPublicMounts, parseMounts, rebaseMountTable, readMountTable, readMountRoots, withWalkedMount } from "../src/mounts.ts";
+import { countMountExclusions, fillMountPolicy, listPublicMounts, parseMounts, readWatchMountSnapshot, rebaseMountTable, readMountTable, readMountRoots, withWalkedMount } from "../src/mounts.ts";
 
 const hostTable = "/dev/nvme0n1p2 / ext4 rw 0 0\n/dev/nvme0n1p3 /home ext4 rw 0 0\nproc /proc proc rw 0 0\n";
 const containerTable = [
@@ -133,4 +133,67 @@ test("transient containerd, kubelet and overlayfs runtime mounts are excluded wh
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("readWatchMountSnapshot reads mountinfo once and skips statfs when only excluded runtime mounts churn", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-snap-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mountsPath = path.join(dir, "mounts");
+  const infoPath = path.join(dir, "mountinfo");
+  const baseInfo = [
+    "10 1 8:1 / / rw - ext4 /dev/nvme0n1p2 rw",
+    "11 10 8:2 / /srv rw - ext4 /dev/nvme0n1p3 rw",
+    "12 11 0:42 / /srv/k3s/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/1/fs rw - overlay overlay rw",
+  ].join("\n") + "\n";
+  fs.writeFileSync(infoPath, baseInfo);
+
+  const statfsMock = t.mock.method(promises, "statfs", async () => ({
+    bsize: 4096, blocks: 1000, bfree: 500, bavail: 400, type: 0, files: 0, ffree: 0,
+  }));
+
+  const first = await readWatchMountSnapshot("/", mountsPath, "/var/lib/kubelet/pods");
+  assert.equal(first.unchanged, false);
+  assert.equal(first.rawCount, 2);
+  assert.equal(first.excluded, 1);
+  assert.equal(first.roots.get("/srv"), "/");
+  assert.equal(statfsMock.mock.callCount(), 2);
+
+  // Add 50 transient containerd/kubelet runtime mounts: visibleKey is unchanged so statfs is skipped.
+  const churn = Array.from({ length: 50 }, (_, i) =>
+    `${20 + i} 11 0:${50 + i} / /srv/k3s/rancher/k3s/agent/containerd/tmpmounts/m${i} rw - overlayfs overlay rw`,
+  ).join("\n") + "\n";
+  fs.writeFileSync(infoPath, baseInfo + churn);
+  const second = await readWatchMountSnapshot("/", mountsPath, "/var/lib/kubelet/pods", first.visibleKey);
+  assert.equal(second.unchanged, true);
+  assert.equal(second.rawCount, 2);
+  assert.equal(second.excluded, 51);
+  assert.equal(statfsMock.mock.callCount(), 2, "statfs must be skipped when only excluded mounts changed");
+
+  // Changing a visible bind root invalidates visibleKey and triggers statfs.
+  fs.writeFileSync(infoPath, baseInfo.replace("11 10 8:2 / /srv", "11 10 8:2 /sub /srv"));
+  const third = await readWatchMountSnapshot("/", mountsPath, "/var/lib/kubelet/pods", second.visibleKey);
+  assert.equal(third.unchanged, false);
+  assert.equal(third.roots.get("/srv"), "/sub");
+  assert.equal(statfsMock.mock.callCount(), 4);
+});
+
+test("fillMountPolicy caches layout across repeated calls with many runtime mounts", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "filedeck-pol-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mountsPath = path.join(dir, "mounts");
+  const infoPath = path.join(dir, "mountinfo");
+  const lines = [
+    "10 1 8:1 / / rw - ext4 /dev/nvme0n1p2 rw",
+    "11 10 8:2 / /srv rw - ext4 /dev/nvme0n1p3 rw",
+  ];
+  for (let i = 0; i < 200; i++) {
+    lines.push(`${20 + i} 11 0:${60 + i} / /var/lib/kubelet/pods/p${i}/volumes/kubernetes.io~projected/kube-api rw - tmpfs tmpfs rw`);
+  }
+  fs.writeFileSync(infoPath, lines.join("\n") + "\n");
+  const pol = await fillMountPolicy("/", mountsPath, "/var/lib/kubelet/pods");
+  const l1 = pol.layout("/", true);
+  const l2 = pol.layout("/", true);
+  assert.equal(l1, l2);
+  assert.equal(pol.eligible("/srv/app"), true);
+  assert.equal(pol.eligible("/var/lib/kubelet/pods/p0/volumes/kubernetes.io~projected/kube-api"), false);
 });

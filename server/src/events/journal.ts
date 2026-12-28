@@ -1,10 +1,9 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { pipeline } from "node:stream";
+import { pipeline, Transform } from "node:stream";
 import { promisify } from "node:util";
 import * as zlib from "node:zlib";
-import type { Transform } from "node:stream";
 import { constants, createGunzip, gzip, gunzip } from "node:zlib";
 import { randomBytes } from "node:crypto";
 import { formatCursor } from "./cursor.ts";
@@ -79,8 +78,8 @@ interface ZstdBindings {
 const zstd = zlib as unknown as ZstdBindings;
 const ZSTD_LEVEL_PARAM = zstd.constants.ZSTD_c_compressionLevel;
 
-/** Node 22's zstd decoder stops after the first concatenated frame; enable zstd only when a two-frame probe decodes in full. */
-function probeZstdMultiFrame(): boolean {
+/** Verify that Node's built-in zstd bindings can compress and decompress a single frame. */
+function probeZstdSingleFrame(): boolean {
   if (typeof zstd.zstdCompress !== "function"
     || typeof zstd.zstdCompressSync !== "function"
     || typeof zstd.zstdDecompress !== "function"
@@ -88,6 +87,19 @@ function probeZstdMultiFrame(): boolean {
     || typeof zstd.createZstdDecompress !== "function") {
     return false;
   }
+  try {
+    const opts = ZSTD_LEVEL_PARAM !== undefined ? { params: { [ZSTD_LEVEL_PARAM]: 1 } } : {};
+    const f1 = zstd.zstdCompressSync(Buffer.from("frame-one\n"), opts);
+    const out = zstd.zstdDecompressSync(f1);
+    return out.toString("utf8") === "frame-one\n";
+  } catch {
+    return false;
+  }
+}
+
+/** Node 22's zstd decoder stops after the first concatenated frame; detect whether native multi-frame decoding works. */
+function probeZstdNativeMultiFrame(): boolean {
+  if (typeof zstd.zstdCompressSync !== "function" || typeof zstd.zstdDecompressSync !== "function") return false;
   try {
     const opts = ZSTD_LEVEL_PARAM !== undefined ? { params: { [ZSTD_LEVEL_PARAM]: 1 } } : {};
     const f1 = zstd.zstdCompressSync(Buffer.from("frame-one\n"), opts);
@@ -99,13 +111,136 @@ function probeZstdMultiFrame(): boolean {
   }
 }
 
-const HAS_ZSTD = probeZstdMultiFrame();
+export const HAS_ZSTD = probeZstdSingleFrame();
+export const HAS_ZSTD_NATIVE_MULTI = HAS_ZSTD && probeZstdNativeMultiFrame();
 
 const SEG = /^seg-(\d{15})\.jsonl(\.gz|\.zst)?$/;
 const gzipCompress = promisify(gzip);
 const gzipDecompress = promisify(gunzip);
 const zstdCompressAsync = HAS_ZSTD ? promisify(zstd.zstdCompress!) : null;
 const zstdDecompressAsync = HAS_ZSTD ? promisify(zstd.zstdDecompress!) : null;
+
+/**
+ * Scan one RFC 8878 zstd frame (or skippable frame) starting at `off`.
+ * Returns the exact frame byte length if complete, `0` if more bytes are needed,
+ * or `-1` if the magic or frame header is invalid.
+ */
+export function nextZstdFrameSize(buf: Buffer, off = 0): number {
+  const len = buf.length;
+  if (len - off < 4) return 0;
+  const magic = buf.readUInt32LE(off);
+  if (((magic & 0xfffffff0) >>> 0) === 0x184d2a50) {
+    if (len - off < 8) return 0;
+    const total = 8 + buf.readUInt32LE(off + 4);
+    return off + total <= len ? total : 0;
+  }
+  if (magic !== 0xfd2fb528) return -1;
+  if (len - off < 5) return 0;
+  const fhd = buf[off + 4]!;
+  if ((fhd & 0x08) !== 0) return -1;
+  const singleSegment = (fhd & 0x20) !== 0;
+  const hasChecksum = (fhd & 0x04) !== 0;
+  const dictFlag = fhd & 0x03;
+  const dictBytes = dictFlag === 0 ? 0 : dictFlag === 1 ? 1 : dictFlag === 2 ? 2 : 4;
+  const fcsFlag = (fhd >>> 6) & 0x03;
+  const fcsBytes = fcsFlag === 0 ? (singleSegment ? 1 : 0) : fcsFlag === 1 ? 2 : fcsFlag === 2 ? 4 : 8;
+  const winBytes = singleSegment ? 0 : 1;
+  let pos = off + 5 + winBytes + dictBytes + fcsBytes;
+  if (pos > len) return 0;
+  for (;;) {
+    if (pos + 3 > len) return 0;
+    const hdr = buf[pos]! | (buf[pos + 1]! << 8) | (buf[pos + 2]! << 16);
+    const lastBlock = (hdr & 1) !== 0;
+    const blockType = (hdr >>> 1) & 3;
+    if (blockType === 3) return -1;
+    const blockSize = hdr >>> 3;
+    const payloadLen = blockType === 1 ? 1 : blockSize;
+    pos += 3 + payloadLen;
+    if (pos > len) return 0;
+    if (lastBlock) break;
+  }
+  if (hasChecksum) {
+    pos += 4;
+    if (pos > len) return 0;
+  }
+  return pos - off;
+}
+
+/** Decompress one or more concatenated RFC 8878 zstd frames, enforcing a total output cap. */
+export async function decompressZstdFrames(data: Buffer, maxOutputLength: number): Promise<Buffer> {
+  if (!zstdDecompressAsync) throw new Error("zstd decompression unavailable");
+  if (data.length === 0) return Buffer.alloc(0);
+  let off = 0;
+  let total = 0;
+  const parts: Buffer[] = [];
+  while (off < data.length) {
+    const size = nextZstdFrameSize(data, off);
+    if (size <= 0) throw new Error(size < 0 ? "invalid zstd frame" : "truncated zstd frame");
+    if (((data.readUInt32LE(off) & 0xfffffff0) >>> 0) === 0x184d2a50) {
+      off += size;
+      continue;
+    }
+    const remain = maxOutputLength - total;
+    if (remain < 0) throw new Error("zstd output exceeds limit");
+    const frame = off === 0 && size === data.length ? data : data.subarray(off, off + size);
+    const out = await zstdDecompressAsync(frame, { maxOutputLength: Math.max(1, remain) });
+    total += out.length;
+    if (total > maxOutputLength) throw new Error("zstd output exceeds limit");
+    parts.push(out);
+    off += size;
+  }
+  return parts.length === 1 ? parts[0]! : Buffer.concat(parts, total);
+}
+
+/**
+ * Streaming multi-frame zstd decompressor for runtimes (such as Node 22) whose
+ * built-in `createZstdDecompress` stops after the first concatenated frame.
+ */
+export function createZstdFrameSplitterDecompressor(chunkSize?: number): Transform {
+  if (!zstdDecompressAsync) throw new Error("zstd decompression unavailable");
+  const decompress = zstdDecompressAsync;
+  let carry: Buffer = Buffer.alloc(0);
+  return new Transform({
+    highWaterMark: chunkSize,
+    transform(chunk: Buffer, _encoding, cb) {
+      const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+      let off = 0;
+      const run = async () => {
+        while (off < buf.length) {
+          if (this.destroyed) {
+            carry = Buffer.alloc(0);
+            return;
+          }
+          const size = nextZstdFrameSize(buf, off);
+          if (size < 0) throw new Error("invalid zstd frame");
+          if (size === 0) break;
+          if (((buf.readUInt32LE(off) & 0xfffffff0) >>> 0) === 0x184d2a50) {
+            off += size;
+            continue;
+          }
+          const frame = buf.subarray(off, off + size);
+          off += size;
+          const out = await decompress(frame, {});
+          if (this.destroyed) {
+            carry = Buffer.alloc(0);
+            return;
+          }
+          if (out.length) this.push(out);
+        }
+        carry = off < buf.length ? Buffer.from(buf.subarray(off)) : Buffer.alloc(0);
+      };
+      run().then(() => cb(), (err) => cb(err as Error));
+    },
+    flush(cb) {
+      if (carry.length) {
+        carry = Buffer.alloc(0);
+        cb(new Error("truncated zstd frame"));
+        return;
+      }
+      cb();
+    },
+  });
+}
 
 function compressFrame(codec: Codec, data: Buffer): Promise<Buffer> {
   if (codec === "zstd") {
@@ -119,7 +254,7 @@ function compressFrame(codec: Codec, data: Buffer): Promise<Buffer> {
 function decompressFrame(codec: Codec, data: Buffer, maxOutputLength: number): Promise<Buffer> {
   if (codec === "zstd") {
     if (!zstdDecompressAsync) return Promise.reject(new Error("zstd decompression unavailable"));
-    return zstdDecompressAsync(data, { maxOutputLength });
+    return HAS_ZSTD_NATIVE_MULTI ? zstdDecompressAsync(data, { maxOutputLength }) : decompressZstdFrames(data, maxOutputLength);
   }
   return gzipDecompress(data, { maxOutputLength });
 }
@@ -127,7 +262,7 @@ function decompressFrame(codec: Codec, data: Buffer, maxOutputLength: number): P
 function createDecompressor(codec: Codec, chunkSize: number): Transform {
   if (codec === "zstd") {
     if (!zstd.createZstdDecompress) throw new Error("zstd decompression unavailable");
-    return zstd.createZstdDecompress({ chunkSize });
+    return HAS_ZSTD_NATIVE_MULTI ? zstd.createZstdDecompress({ chunkSize }) : createZstdFrameSplitterDecompressor(chunkSize);
   }
   return createGunzip({ chunkSize });
 }

@@ -46,27 +46,29 @@ static const unsigned char DIRH4[8] = "DIRHAND4";
 static const unsigned char *const HANDLES[] = {DIRH, DIRH2, (const unsigned char *)"DIRHGONE", (const unsigned char *)"DIRHOUTS", (const unsigned char *)"DIRHNEWH", (const unsigned char *)"DIRHLOST", DIRH3, DIRH4};
 static int fsid[2] = {1, 2};
 
-static void prime_h(const char *path, const unsigned char *handle) {
+static void prime_fs(const int fs[2], const char *path, const unsigned char *handle) {
 	struct { unsigned handle_bytes; int handle_type; unsigned char b[8]; } h = {8, 1, {0}};
 	memcpy(h.b, handle, 8);
 	unsigned char key[KEYMAX];
-	size_t klen = key_make(key, fsid, (struct file_handle *)&h);
+	size_t klen = key_make(key, fs, (struct file_handle *)&h);
 	cache_put(key, klen, path);
 }
+static void prime_h(const char *path, const unsigned char *handle) { prime_fs(fsid, path, handle); }
 static void prime(const char *path) { prime_h(path, DIRH); }
 static void prime2(const char *path) { prime_h(path, DIRH2); }
 
-/* a mount of the one filesystem: where it is and which folder of the filesystem it shows */
-static void addm(const char *target, const char *root) {
-	struct fsrec *f = &fss[0];
+/* a mount of one filesystem: where it is and which folder of the filesystem it shows */
+static void addm_fs(int fi, const char *target, const char *root) {
+	struct fsrec *f = &fss[fi];
 	f->m = realloc(f->m, (size_t)(f->nm + 1) * sizeof *f->m);
 	f->m[f->nm] = (struct mnt){strdup(target), strlen(target), strdup(root), strlen(root), 99, strdup(target), f->nm, 0, 0};
 	f->nm++;
 	qsort(f->m, (size_t)f->nm, sizeof *f->m, mnt_cmp);
 }
+static void addm(const char *target, const char *root) { addm_fs(0, target, root); }
 
 /* one event in a buffer of exactly its size, so a read past its end is a fault under AddressSanitizer */
-static void feed(uint64_t mask, int nr, const struct R *r) {
+static void feed_fs(const int fs[2], uint64_t mask, int nr, const struct R *r) {
 	size_t total = sizeof(struct fanotify_event_metadata);
 	size_t rl[8];
 	for (int i = 0; i < nr; i++) {
@@ -86,7 +88,7 @@ static void feed(uint64_t mask, int nr, const struct R *r) {
 		struct fanotify_event_info_fid *f = (void *)p;
 		f->hdr.info_type = (unsigned char)r[i].type;
 		f->hdr.len = (unsigned short)rl[i];
-		memcpy(&f->fsid, fsid, sizeof fsid);
+		memcpy(&f->fsid, fs, sizeof(int) * 2);
 		struct file_handle *fh = (void *)f->handle;
 		fh->handle_bytes = r[i].handle_bytes;
 		fh->handle_type = 1;
@@ -97,6 +99,7 @@ static void feed(uint64_t mask, int nr, const struct R *r) {
 	handle(ev);
 	free(buf);
 }
+static void feed(uint64_t mask, int nr, const struct R *r) { feed_fs(fsid, mask, nr, r); }
 
 static void ev1(uint64_t mask, const char *name) {
 	struct R r = {FAN_EVENT_INFO_TYPE_DFID_NAME, name, 8, 8, 0};
@@ -109,6 +112,7 @@ int main(int argc, char **argv) {
 	const char *dir = argc > 2 ? argv[2] : "/work";
 	fss[0].fsid[0] = fsid[0];
 	fss[0].fsid[1] = fsid[1];
+	fss[0].cache_gen = ++next_fs_gen;
 	nfs = 1;
 	caps_rename = caps_target = 1;
 	cache_init(1024);
@@ -171,7 +175,7 @@ int main(int argc, char **argv) {
 		stats_emit();
 	} else if (!strcmp(sc, "dir-rename-cache")) {
 		/* Rename /work/moved -> /work/dest: directory renames clear the entire FID
-		 * cache so nested renames in one backlog can never resolve stale paths. */
+		 * cache of the affected filesystem so nested renames in one backlog can never resolve stale paths. */
 		prime_h("/work/moved/sub", DIRH2);
 		prime_h("/work/moved2", DIRH3);
 		prime_h("/other", DIRH4);
@@ -186,6 +190,26 @@ int main(int argc, char **argv) {
 		feed(FAN_CREATE, 1, &r_sub); /* must miss (cache cleared) */
 		feed(FAN_CREATE, 1, &r_sib); /* must miss (cache cleared) */
 		feed(FAN_CREATE, 1, &r_oth); /* must miss (cache cleared) */
+		stats_emit();
+	} else if (!strcmp(sc, "dir-rename-cross-fs")) {
+		/* Directory rename on fs0 invalidates fs0's cache without evicting fs1's cached handles. */
+		int fsid2[2] = {3, 4};
+		fss[1].fsid[0] = fsid2[0];
+		fss[1].fsid[1] = fsid2[1];
+		fss[1].cache_gen = ++next_fs_gen;
+		nfs = 2;
+		addm_fs(1, "/data", "/");
+		prime_h("/work/moved/sub", DIRH2);
+		prime_fs(fsid2, "/keep", DIRH3);
+		struct R mv[2] = {
+			{FAN_EVENT_INFO_TYPE_OLD_DFID_NAME, "moved", 8, 8, 0, 0},
+			{FAN_EVENT_INFO_TYPE_NEW_DFID_NAME, "dest", 8, 8, 0, 0},
+		};
+		feed(FAN_RENAME | FAN_ONDIR, 2, mv);
+		struct R r_same = {FAN_EVENT_INFO_TYPE_DFID_NAME, "a", 8, 8, 0, 1};
+		struct R r_other = {FAN_EVENT_INFO_TYPE_DFID_NAME, "ok", 8, 8, 0, 6};
+		feed(FAN_CREATE, 1, &r_same);           /* fs0: must miss */
+		feed_fs(fsid2, FAN_CREATE, 1, &r_other); /* fs1: must hit */
 		stats_emit();
 	} else if (!strcmp(sc, "rename-held")) {
 		ev1(FAN_MODIFY, "a"); /* reported */
