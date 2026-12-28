@@ -99,7 +99,7 @@
 #define THR_MASK (THR_SLOTS - 1)
 #define PEND_POLL_MS 250
 #define STATS_MS 5000
-#define COALESCE_MS 15
+#define COALESCE_MS 50
 
 /* A mount that is given on the command line or added live: where it is (target, as this process sees it) and which folder of the filesystem it shows (root). */
 struct mnt {
@@ -1278,6 +1278,7 @@ int main(int argc, char **argv) {
 	long long last_stats = now_ms();
 	long long rate_win_start = 0;
 	unsigned long long rate_win_events = 0;
+	unsigned long long rate_prev_events = 0;
 	int pace_cap = caps_unlimited ? COALESCE_MS : 5;
 	for (;;) {
 		/* nothing pending and no counters to report: sleep until a descriptor has news */
@@ -1365,12 +1366,15 @@ int main(int argc, char **argv) {
 		 * immediately with 0 ms added latency. */
 		if (batch_events > 0) {
 			if (rate_win_start == 0 || now - rate_win_start >= 100) {
+				rate_prev_events = (rate_win_start != 0 && now - rate_win_start < 200) ? rate_win_events : 0;
 				rate_win_start = now;
 				rate_win_events = batch_events;
 			} else {
 				rate_win_events += batch_events;
 			}
-			int sustained = !want_sync && !saw_overflow && !saw_dir_change && !big_read && rate_win_events >= 256;
+			unsigned long long recent_events = rate_prev_events + rate_win_events;
+			int sustained = !want_sync && !saw_overflow && recent_events >= 256 &&
+				(caps_unlimited || (!saw_dir_change && !big_read));
 			if (sustained && pace_cap > 0) {
 				int pace = pace_cap;
 				if (npend && thr_next > now && thr_next - now < pace) pace = (int)(thr_next - now);

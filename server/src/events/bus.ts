@@ -55,6 +55,7 @@ type Staged = NewEvent & { time: number; labels?: Record<string, string>; fromLa
 
 /** Seen again after the previous writer's last event: the overlap that makes a hand-over lose nothing (a repeat is allowed, a gap is not). */
 const ADOPT_SLACK_MS = 2000;
+const SUB_PACK_CHUNK = 16384;
 
 export class Subscriber {
   private qBuf: Buffer[] = [];
@@ -62,6 +63,8 @@ export class Subscriber {
   private qLen: number[] = [];
   private qSeq: number[] = [];
   private qBytes = 0;
+  private packBuf: Buffer | null = null;
+  private packOff = 0;
   private waiter: (() => void) | null = null;
   private room: (() => void) | null = null;
   private liveBufs: Buffer[] = [];
@@ -168,14 +171,28 @@ export class Subscriber {
   }
 
   private acceptSlice(seq: number, buf: Buffer, off: number, len: number): void {
-    // Detach views into oversized staging slabs (e.g. 528 KiB journal buffers)
+    // Detach views into oversized staging slabs (e.g. 1 MiB journal buffers)
     // whenever a line is retained without an immediate draining waiter, so a
     // stalled or narrowly filtered subscriber cannot pin hundreds of MiB.
-    if (buf.buffer.byteLength > 16384 && buf.buffer.byteLength > len && (this.state === "replay" || this.qBuf.length > 0 || !this.waiter)) {
-      const copy = Buffer.allocUnsafeSlow(len);
-      buf.copy(copy, 0, off, off + len);
-      buf = copy;
-      off = 0;
+    // Pack detached lines into a bounded 16 KiB tail chunk so live bursts avoid
+    // per-event unpooled allocations and keep nextChunk() on its zero-copy path.
+    if (buf.buffer.byteLength > SUB_PACK_CHUNK && buf.buffer.byteLength > len && (this.state === "replay" || this.qBuf.length > 0 || !this.waiter)) {
+      if (len <= SUB_PACK_CHUNK) {
+        if (!this.packBuf || this.packOff + len > this.packBuf.length) {
+          this.packBuf = Buffer.allocUnsafeSlow(SUB_PACK_CHUNK);
+          this.packOff = 0;
+        }
+        const dstOff = this.packOff;
+        buf.copy(this.packBuf, dstOff, off, off + len);
+        this.packOff = dstOff + len;
+        buf = this.packBuf;
+        off = dstOff;
+      } else {
+        const copy = Buffer.allocUnsafeSlow(len);
+        buf.copy(copy, 0, off, off + len);
+        buf = copy;
+        off = 0;
+      }
     }
     if (this.state === "replay") {
       this.liveBufs.push(buf);
@@ -232,6 +249,8 @@ export class Subscriber {
     this.liveLens = [];
     this.liveSeqs = [];
     this.liveBytes = 0;
+    this.packBuf = null;
+    this.packOff = 0;
     this.state = "closing";
     this.room?.();
     this.wake();
@@ -497,6 +516,8 @@ export class Subscriber {
     this.liveLens = [];
     this.liveSeqs = [];
     this.liveBytes = 0;
+    this.packBuf = null;
+    this.packOff = 0;
     this.state = "closing";
     this.room?.();
     this.wake();
@@ -514,6 +535,8 @@ export class Subscriber {
     this.liveOffs = [];
     this.liveLens = [];
     this.liveSeqs = [];
+    this.packBuf = null;
+    this.packOff = 0;
     this.bus.remove(this);
     this.room?.();
     this.wake();

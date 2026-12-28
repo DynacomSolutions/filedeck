@@ -378,7 +378,8 @@ agent:
   # Folders named in `exclude` (names, globs or runs like `.git/objects`, at any depth) never write to the size store: their size comes from the scheduled
   # scans. The change event stream and its journal are not affected. An empty `exclude` turns excludes off.
   sizeStore:
-    commitMs: 30000
+    commitMs: 60000
+    settleMs: 5000
     exclude: ""
   # Size gauges (docs/configuration.md): folders exported on the agent /metrics as filedeck_path_bytes{node,path}. The value is read from the size store at
   # scrape time: no walk, no job. A folder the store does not hold has no series (filedeck_path_bytes_missing counts them). Needs `fanotify.enabled` to stay current.
