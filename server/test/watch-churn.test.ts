@@ -842,3 +842,97 @@ test("a wide parent stays dirty across restart until the next exact read", async
   assert.equal((await store.scan("/")).bytes, 7);
   assert.equal(await store.vouches("/"), true);
 });
+
+test("WatchChurn reaches 60 s window with commitMs=60000 under sustained churn or pressure", () => {
+  const q = new WatchChurn(60_000, 2000);
+  // Single hot path exceeding HOT * 4 reaches level 5 -> 60_000 ms.
+  for (let n = 1; n <= 205; n++) q.observe("/hot", n);
+  assert.equal(q.interval, 60_000);
+  for (let t = 300; t <= 60_000; t += 100) {
+    q.observe("/hot", t);
+    assert.deepEqual(q.take(t).paths, []);
+  }
+  assert.deepEqual(q.take(60_001).paths, ["/hot"]);
+
+  // Level 4 under pressure also reaches 60_000 ms.
+  const q2 = new WatchChurn(60_000, 64);
+  q2.feedback(0, 500);
+  for (let n = 1; n <= 105; n++) q2.observe("/busy", n);
+  assert.equal(q2.interval, 60_000);
+});
+
+test("WatchChurn promotes repeated 1-3 ev/s trickle across consecutive seconds and decays when quiet", () => {
+  const q = new WatchChurn(60_000, 2000);
+  // One-off edit stays responsive at 150 ms.
+  q.observe("/trickle", 0);
+  assert.equal(q.interval, 150);
+  assert.deepEqual(q.take(150).paths, ["/trickle"]);
+
+  // Repeated 1 ev/s touches across consecutive seconds climb the backoff ladder.
+  const seenWindows = new Set<number>();
+  for (let sec = 1; sec <= 20; sec++) {
+    const t = sec * 1000;
+    q.observe("/trickle", t);
+    seenWindows.add(q.interval);
+    q.take(t);
+  }
+  assert.ok(seenWindows.has(1000), `expected promotion to 1000 ms, saw ${[...seenWindows]}`);
+  assert.ok(seenWindows.has(5000), `expected promotion to 5000 ms, saw ${[...seenWindows]}`);
+  assert.ok(seenWindows.has(15000), `expected promotion to 15000 ms, saw ${[...seenWindows]}`);
+  assert.ok(q.interval >= 15000, `expected sustained trickle >= 15000 ms, got ${q.interval}`);
+
+  // After a quiet gap (>= 10 s), the path decays cleanly back to 150 ms.
+  q.take(60_000);
+  q.observe("/trickle", 75_000);
+  assert.equal(q.interval, 150);
+  assert.deepEqual(q.take(75_150).paths, ["/trickle"]);
+});
+
+test("WatchChurn compact() applies 85% hysteresis without collapsing quiet paths into /", () => {
+  const q = new WatchChurn(60_000, 100);
+  // Seed 20 subtrees of 5 dirs each = 100 entries.
+  for (let g = 0; g < 20; g++) {
+    for (let i = 0; i < 5; i++) q.observe(`/grp-${g}/d${i}`, 1000);
+  }
+  assert.equal(q.queue.size, 100);
+  // One more dir crosses capacity -> compact() collapses down to <= 85 (15% headroom).
+  q.observe("/home/user", 1000);
+  assert.ok(q.queue.size <= 85, `expected queue.size <= 85 after compact hysteresis, got ${q.queue.size}`);
+  assert.equal(q.queue.has("/"), false, "hysteresis must not collapse into / while non-root subtrees exist");
+  assert.ok(q.take(1200).paths.includes("/home/user"), "quiet /home/user must stay live");
+});
+
+test("WatchChurn take() respects settleMs=15000 for cold batching without delaying first quiet edit", () => {
+  const q = new WatchChurn(60_000, 2000, 15_000);
+  q.observe("/first", 1000);
+  assert.deepEqual(q.take(1150, false, true).paths, ["/first"]);
+  // Subsequent cold edits wait for settleMs (15000 ms after 1150 -> 16150).
+  q.observe("/second", 2000);
+  q.observe("/third", 5000);
+  assert.deepEqual(q.take(10_000, false, true).paths, []);
+  assert.deepEqual(q.take(16_149, false, true).paths, []);
+  assert.deepEqual(q.take(16_150, false, true).paths.sort(), ["/second", "/third"]);
+});
+
+test("WatchChurn trickle promotion does not heat ancestor folders for one-off edits", () => {
+  const q = new WatchChurn(60_000, 2000);
+  for (let sec = 0; sec < 30; sec++) {
+    q.observe("/ws/proj/src/a", sec * 1000);
+    q.take(sec * 1000);
+  }
+  // One-off edit in parent folder immediately after child trickle stays responsive at 150 ms.
+  q.observe("/ws/proj", 30_000);
+  assert.deepEqual(q.take(30_150).paths, ["/ws/proj"]);
+});
+
+test("WatchChurn compact() hysteresis stops before collapsing an ancestor of the quiet path", () => {
+  const q = new WatchChurn(60_000, 100);
+  for (let i = 0; i < 10; i++) q.observe(`/g/d${i}`, 1000);
+  for (let i = 0; i < 90; i++) q.observe(`/w/d${i}`, i < 45 ? 1000 : 2000);
+  assert.equal(q.queue.size, 100);
+  q.observe("/w/quiet/home", 2000);
+  assert.equal(q.queue.size, 92);
+  assert.equal(q.queue.has("/w"), false, "compact hysteresis must not collapse ancestor /w once under capacity");
+  assert.equal(q.queue.has("/g"), true);
+  assert.ok(q.take(2200).paths.includes("/w/quiet/home"), "quiet /w/quiet/home must stay live");
+});

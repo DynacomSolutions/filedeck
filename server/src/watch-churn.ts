@@ -1,11 +1,12 @@
 /** The deadline runs from the first change, so a continuous stream cannot
  * postpone a checkpoint indefinitely. Never apply global pressure to a cold
  * path. Count leaves before their ancestors to isolate hot siblings. */
-const WINDOWS = [150, 1000, 5000, 15000, 30000];
+const WINDOWS = [150, 1000, 5000, 15000, 30000, 60000];
 const SECOND = 1000;
 const HOT = 50;
+const TRICKLE_PROMOTE = 3;
 const TREE_MEMBERS = 64;
-type Rate = { start: number; events: number; last: number; level: number };
+type Rate = { start: number; events: number; last: number; level: number; streak: number };
 type Entry = { first: number; due: number; tree: boolean; members?: Set<string>; collapsed?: boolean };
 const parent = (p: string) => p.slice(0, p.lastIndexOf("/"));
 const within = (p: string, root: string) => root === "/" || p === root || p.startsWith(root + "/");
@@ -55,24 +56,40 @@ export class WatchChurn {
     if (elapsed > WINDOWS[0]!) this.slowUntil = now + SECOND;
   }
 
-  private sample(p: string, now: number, count = 1) {
+  private sample(p: string, now: number, count = 1, promote = true) {
     let rate = this.rates.get(p);
     if (!rate) {
       if (this.rates.size >= this.capacity) this.rates.delete(this.rates.keys().next().value!);
-      rate = { start: now, last: now, events: 0, level: 0 };
+      rate = { start: now, last: now, events: 0, level: 0, streak: 0 };
       this.rates.set(p, rate);
     }
     if (now < rate.start || now - rate.start >= SECOND) {
-      // Decay on slow windows too. A trickle of one event every 900 ms
-      // must not preserve a storm's 30-second delay forever.
-      const quiet = Math.floor(Math.abs(now - rate.last) / SECOND);
-      rate.level = Math.max(0, rate.level - Math.max(quiet, Number(rate.events < 4)));
+      if (!promote) {
+        const elapsed = Math.max(1, Math.floor(Math.abs(now - rate.start) / SECOND));
+        rate.streak = 0;
+        rate.level = Math.max(0, rate.level - elapsed);
+      } else {
+        const quiet = Math.floor(Math.abs(now - rate.last) / SECOND);
+        if (quiet >= 2 || now < rate.last) {
+          // Decay cleanly once the path has been quiet for at least 2 s.
+          rate.streak = 0;
+          rate.level = Math.max(0, rate.level - Math.max(quiet, 1));
+        } else {
+          // Promote repeatedly-active paths across consecutive windows so
+          // persistent 1-3 ev/s trickles back off instead of staying at level 0.
+          rate.streak++;
+          if (rate.streak >= TRICKLE_PROMOTE) {
+            rate.level = Math.min(WINDOWS.length - 1, rate.level + 1);
+            rate.streak = 0;
+          }
+        }
+      }
       rate.events = 0;
       rate.start = now;
     }
     rate.last = now;
     const n = (rate.events += count);
-    const level = n > HOT * 2 ? 4 : n > HOT ? 3 : n >= 16 ? 2 : n >= 4 ? 1 : 0;
+    const level = n > HOT * 4 ? 5 : n > HOT * 2 ? 4 : n > HOT ? 3 : n >= 16 ? 2 : n >= 4 ? 1 : 0;
     rate.level = Math.max(rate.level, level);
     return rate;
   }
@@ -158,14 +175,21 @@ export class WatchChurn {
   }
 
   private compact(now: number, exclude: string) {
-    const root = this.heaviestRoot(exclude);
-    const rate = this.hot.get(root) ?? this.rates.get(root) ?? { start: now, last: now, events: HOT + 1, level: 3 };
-    rate.last = now;
-    rate.level = Math.max(rate.level, 3);
-    if (!this.hot.has(root) && this.hot.size >= this.capacity) this.hot.delete(this.hot.keys().next().value!);
+    const target = Math.floor(this.capacity * 0.85);
+    const maxIters = Math.max(1, Math.min(64, this.queue.size - target + 1));
     this.routes.clear();
-    this.hot.set(root, rate);
-    this.put(root, now, rate.level, true, undefined, true);
+    for (let i = 0; i < maxIters && this.queue.size > target; i++) {
+      const before = this.queue.size;
+      const root = this.heaviestRoot(exclude);
+      if (this.queue.size <= this.capacity && within(exclude, root)) break;
+      const rate = this.hot.get(root) ?? this.rates.get(root) ?? { start: now, last: now, events: HOT + 1, level: 3, streak: 0 };
+      rate.last = now;
+      rate.level = Math.max(rate.level, 3);
+      if (!this.hot.has(root) && this.hot.size >= this.capacity) this.hot.delete(this.hot.keys().next().value!);
+      this.hot.set(root, rate);
+      this.put(root, now, rate.level, true, undefined, true);
+      if (this.queue.size >= before || root === "/") break;
+    }
   }
 
   observe(path: string, now: number, count = 1) {
@@ -186,13 +210,19 @@ export class WatchChurn {
               r.start = now;
               r.events = count;
               r.last = now;
-              if (r.events > HOT * 2) r.level = 4;
+              if (++r.streak >= TRICKLE_PROMOTE) {
+                r.level = Math.min(WINDOWS.length - 1, r.level + 1);
+                r.streak = 0;
+              }
+              if (r.events > HOT * 4) r.level = Math.max(r.level, 5);
+              else if (r.events > HOT * 2) r.level = Math.max(r.level, 4);
               this.put(cached, now, r.level, true, path);
               return;
             }
           } else {
             r.last = now;
-            if ((r.events += count) > HOT * 2) r.level = 4;
+            if ((r.events += count) > HOT * 4) r.level = Math.max(r.level, 5);
+            else if (r.events > HOT * 2) r.level = Math.max(r.level, 4);
             this.put(cached, now, r.level, true, path);
             return;
           }
@@ -214,10 +244,15 @@ export class WatchChurn {
               }
               r.start = now;
               r.events = 0;
+              if (++r.streak >= TRICKLE_PROMOTE) {
+                r.level = Math.min(WINDOWS.length - 1, r.level + 1);
+                r.streak = 0;
+              }
             }
             if (this.routes.size < this.capacity) this.routes.set(path, p);
             r.last = now;
-            if ((r.events += count) > HOT * 2) r.level = 4;
+            if ((r.events += count) > HOT * 4) r.level = Math.max(r.level, 5);
+            else if (r.events > HOT * 2) r.level = Math.max(r.level, 4);
             this.put(p, now, r.level, true, path);
             return;
           }
@@ -239,13 +274,19 @@ export class WatchChurn {
               rootHot.start = now;
               rootHot.events = 0;
               rootHot.last = now;
-              if ((rootHot.events += count) > HOT * 2) rootHot.level = 4;
+              if (++rootHot.streak >= TRICKLE_PROMOTE) {
+                rootHot.level = Math.min(WINDOWS.length - 1, rootHot.level + 1);
+                rootHot.streak = 0;
+              }
+              if ((rootHot.events += count) > HOT * 4) rootHot.level = Math.max(rootHot.level, 5);
+              else if (rootHot.events > HOT * 2) rootHot.level = Math.max(rootHot.level, 4);
               this.put("/", now, rootHot.level, true, path, true);
               return;
             }
           } else {
             rootHot.last = now;
-            if ((rootHot.events += count) > HOT * 2) rootHot.level = 4;
+            if ((rootHot.events += count) > HOT * 4) rootHot.level = Math.max(rootHot.level, 5);
+            else if (rootHot.events > HOT * 2) rootHot.level = Math.max(rootHot.level, 4);
             this.put("/", now, rootHot.level, true, path, true);
             return;
           }
@@ -262,7 +303,7 @@ export class WatchChurn {
     let firstAnc = true;
     for (let p = path; p; p = parent(p)) {
       const inc = p === path || firstAnc ? count : 1;
-      const rate = p === path ? leaf : this.sample(p, now, inc);
+      const rate = p === path ? leaf : this.sample(p, now, inc, false);
       if (rate.events <= HOT) {
         if (p !== path) {
           if (firstAnc) {

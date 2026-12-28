@@ -1957,15 +1957,18 @@ export class SizeStore {
       batchWork = 0;
     };
     let mountPolicy = initialMounts;
+    let initialLayout = layout;
     let mountRefreshAt = -Infinity;
     const mountCheckStarted = performance.now();
     const knownDevices = new Map<string | undefined, Set<number>>([[initialMounts?.identity(virtual), new Set([dev])]]);
+    const periodicRefreshMs = mode.automatic ? 10_000 : 1000;
     const refreshMounts = async (reason: "periodic" | "device" | "finish") => {
       if (!initialMounts) return;
       const at = performance.now();
-      if (reason !== "finish" && (at - mountRefreshAt < 1000
-        || (reason === "periodic" && at - mountCheckStarted < 1000))) return;
-      const current = await initialMounts.refresh().catch(() => undefined);
+      if (reason === "periodic" && (at - mountRefreshAt < periodicRefreshMs
+        || at - mountCheckStarted < 1000)) return;
+      if (reason === "device" && at - mountRefreshAt < 1000) return;
+      const current = await mountPolicy!.refresh().catch(() => undefined);
       mountRefreshAt = performance.now();
       if (!current) {
         if (initialMounts.mountpoint(virtual) || [...initialMounts.points].some((p) => atOrBelow(p, virtual))) {
@@ -1973,16 +1976,19 @@ export class SizeStore {
         }
         return;
       }
-      if (current !== initialMounts && current.layout(virtual, !!mode.automatic) !== (layout ?? initialMounts.layout(virtual, !!mode.automatic))) {
-        // The layout can affect completed folders as well as cursors and entries still in the queue.
-        // Restart the walk at its root so no aggregate from the previous layout reaches the store.
-        const changed = new Set([...initialMounts.points, ...current.points]);
-        const affected = current.identity(virtual) !== initialMounts.identity(virtual)
-          ? [virtual]
-          : [...changed].filter((p) => atOrBelow(p, virtual) && initialMounts.identity(p) !== current.identity(p));
-        throw new MountLayoutChanged(current, affected);
+      if (current !== mountPolicy) {
+        initialLayout ??= initialMounts.layout(virtual, !!mode.automatic);
+        if (current.layout(virtual, !!mode.automatic) !== initialLayout) {
+          // The layout can affect completed folders as well as cursors and entries still in the queue.
+          // Restart the walk at its root so no aggregate from the previous layout reaches the store.
+          const changed = new Set([...initialMounts.points, ...current.points]);
+          const affected = current.identity(virtual) !== initialMounts.identity(virtual)
+            ? [virtual]
+            : [...changed].filter((p) => atOrBelow(p, virtual) && initialMounts.identity(p) !== current.identity(p));
+          throw new MountLayoutChanged(current, affected);
+        }
+        if (current.points !== mountPolicy!.points) mountPolicy = current;
       }
-      mountPolicy = current;
     };
     const boundary = (p: string) => {
       if (mode.automatic) return mode.automatic.denied(p) || mountPolicy!.boundary(p);
@@ -2965,6 +2971,7 @@ export class SizeStore {
   private async commitEntries(parts: EntryPatch[], policy: FillMountPolicy | undefined, valid: () => boolean) {
     if (!parts.length || !valid()) return [];
     const current = await policy?.refresh();
+    if (current && this.watchPolicy === policy) this.watchPolicy = current;
     if (!valid() || !this.isWriter) return [];
     const ready = current === policy ? parts : parts.filter(({ last }) =>
       current?.layout(last.path, false) === policy?.layout(last.path, false));
@@ -3088,6 +3095,7 @@ export class SizeStore {
       }
       if (leaves.length && valid()) {
         const current = await policy?.refresh();
+        if (current) this.watchPolicy = current;
         const items = leaves.filter(({ row }) => !parents.has(row.path) && (current === policy ||
           current?.layout(row.path, false) === policy?.layout(row.path, false))).map(({ row, delta }) => ({
           path: row.path, dev: row.dev, mount: policy?.mountpoint(row.path),

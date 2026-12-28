@@ -99,7 +99,7 @@
 #define THR_MASK (THR_SLOTS - 1)
 #define PEND_POLL_MS 250
 #define STATS_MS 5000
-#define COALESCE_MS 50
+#define COALESCE_MS 100
 
 /* A mount that is given on the command line or added live: where it is (target, as this process sees it) and which folder of the filesystem it shows (root). */
 struct mnt {
