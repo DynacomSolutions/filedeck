@@ -936,3 +936,34 @@ test("WatchChurn compact() hysteresis stops before collapsing an ancestor of the
   assert.equal(q.queue.has("/g"), true);
   assert.ok(q.take(2200).paths.includes("/w/quiet/home"), "quiet /w/quiet/home must stay live");
 });
+
+test("WatchChurn wide cold take collapses busy subtrees (>= 16) to trees, preserves quiet siblings, never collapses /, and respects force=true", () => {
+  // 1) Wide cold take (>= 64 paths) collapses busy non-root subtrees (>= 16) into trees while keeping quiet siblings in paths.
+  const q = new WatchChurn(60_000, 2000);
+  for (let i = 0; i < 40; i++) q.observe(`/srv/docker/overlay2/layer-${i}`, 1000);
+  for (let i = 0; i < 30; i++) q.observe(`/var/log/pods/pod-${i}`, 1000);
+  q.observe("/home/user/notes", 1000);
+  q.observe("/etc/filedeck", 1000);
+  const res = q.take(1200, false, true);
+  assert.ok(res.trees.includes("/srv/docker/overlay2"), `expected busy docker subtree in trees, got ${JSON.stringify(res.trees)}`);
+  assert.equal(res.trees.includes("/"), false, "wide cold take must never collapse /");
+  assert.ok(res.paths.includes("/home/user/notes"), "quiet sibling /home/user/notes must stay in paths");
+  assert.ok(res.paths.includes("/etc/filedeck"), "quiet sibling /etc/filedeck must stay in paths");
+  assert.ok(!res.paths.some((p) => p.startsWith("/srv/docker/overlay2/")), "collapsed subtree paths must be removed from paths");
+
+  // 2) >= 64 paths spread across top-level roots with no non-root ancestor >= 16 must NEVER collapse /.
+  const q2 = new WatchChurn(60_000, 2000);
+  for (let i = 0; i < 80; i++) q2.observe(`/top-${i}`, 1000);
+  const res2 = q2.take(1200, false, true);
+  assert.deepEqual(res2.trees, [], "must never collapse / when no non-root subtree has >= 16 entries");
+  assert.equal(res2.paths.length, 80);
+
+  // 3) force = true (handover / explicit sync) must NOT collapse cold paths into trees.
+  const q3 = new WatchChurn(60_000, 2000);
+  for (let i = 0; i < 40; i++) q3.observe(`/busy-a/sub-${i}`, 1000);
+  for (let i = 0; i < 40; i++) q3.observe(`/busy-b/sub-${i}`, 1000);
+  q3.observe("/home/user", 1000);
+  const res3 = q3.take(1200, true, true);
+  assert.deepEqual(res3.trees, [], "force=true must not collapse paths into trees");
+  assert.equal(res3.paths.length, 81);
+});

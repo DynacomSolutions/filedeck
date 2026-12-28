@@ -1944,7 +1944,7 @@ export class SizeStore {
       // Target 10 ms of active background work per second. Check between
       // small batches and keep the existing bound after a slow I/O operation.
       if (this.o.cpuShare !== 0) {
-        await sleepMs(Math.min(500, Math.max(50, elapsed * 99)));
+        await sleepMs(Math.min(2000, Math.max(50, elapsed * 99)));
         this.fillPacedMs += performance.now() - pausedAt;
       }
       interrupted();
@@ -3043,6 +3043,10 @@ export class SizeStore {
         const before = known.get(p);
         const parent = parentOf(p);
         if (!before && !known.has(parent)) {
+          if (staleRoots.some((r) => atOrBelow(p, r))) {
+            done.add(p);
+            return;
+          }
           const belowRows = await this.read("below", "SELECT 1 FROM sizes WHERE path > ? AND path < ? LIMIT 1", [...below(p)], null);
           if (belowRows === null || belowRows.length) staleRoots.push(p);
           else done.add(p);

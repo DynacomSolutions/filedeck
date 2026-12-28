@@ -2,6 +2,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
+import { gzipSync } from "node:zlib";
 import path from "node:path";
 import { EventBus, type Subscriber } from "../src/events/bus.ts";
 import { formatCursor, parseCursor } from "../src/events/cursor.ts";
@@ -897,7 +898,7 @@ test("bus: when the journal is lost while a new reader replays it, `reset` comes
   assert.match(String(got[0]!.reason), /lost/);
 });
 
-test("journal: stopping a gzip segment replay early leaves no unhandled stream error", async () => {
+test("journal: stopping a compressed segment replay early leaves no unhandled stream error", async () => {
   const dir = tmp();
   const j = new Journal({ dir, node: "n1", ringEvents: 10, flushMs: 5 });
   await j.open();
@@ -905,8 +906,8 @@ test("journal: stopping a gzip segment replay early leaves no unhandled stream e
     mk(j, (n) => 1000 + n, 400);
     await j.flush();
   }
-  const gz = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl.gz"));
-  assert.ok(gz.length > 0, "expected compressed gzip journal segment");
+  const segs = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl.zst") || f.endsWith(".jsonl.gz"));
+  assert.ok(segs.length > 0, "expected compressed journal segment");
   // 1) Stop mid-segment via upTo < head
   const partial = await readAll(j, 0, j.head - 100);
   assert.equal(partial.length, j.head - 100);
@@ -921,24 +922,24 @@ test("journal: stopping a gzip segment replay early leaves no unhandled stream e
   await j.close();
 });
 
-test("journal: a gzip segment with a zeroed trailing member throws JournalGap(lost)", async () => {
+test("journal: a compressed segment with a zeroed trailing member throws JournalGap(lost)", async () => {
   const dir = tmp();
   const j = new Journal({ dir, node: "n1", ringEvents: 10, flushMs: 5 });
   await j.open();
   mk(j, (n) => 1000 + n, 500);
   await j.flush();
-  const gzName = fs.readdirSync(dir).find((f) => f.endsWith(".jsonl.gz"));
-  assert.ok(gzName, "expected compressed gzip journal segment");
-  const gzPath = path.join(dir, gzName);
-  const firstMemberEnd = fs.statSync(gzPath).size;
+  const segName = fs.readdirSync(dir).find((f) => f.endsWith(".jsonl.zst") || f.endsWith(".jsonl.gz"));
+  assert.ok(segName, "expected compressed journal segment");
+  const segPath = path.join(dir, segName);
+  const firstMemberEnd = fs.statSync(segPath).size;
   mk(j, (n) => 1000 + n, 500);
   await j.flush();
-  const totalBytes = fs.statSync(gzPath).size;
-  assert.ok(totalBytes > firstMemberEnd, "expected second gzip member appended");
-  // Zero out the second member so gunzip stops cleanly after the first member.
-  const buf = fs.readFileSync(gzPath);
+  const totalBytes = fs.statSync(segPath).size;
+  assert.ok(totalBytes > firstMemberEnd, "expected second compressed member appended");
+  // Zero out the second member so decompression stops cleanly after the first member.
+  const buf = fs.readFileSync(segPath);
   buf.fill(0, firstMemberEnd);
-  fs.writeFileSync(gzPath, buf);
+  fs.writeFileSync(segPath, buf);
   await assert.rejects(
     readAll(j, 0, j.head),
     (e: unknown) => e instanceof JournalGap && e.why === "lost",
@@ -1063,7 +1064,7 @@ test("journal: failed flush during read throws JournalGap(lost) and bus emits re
   for (let i = 1; i <= 50; i++) b.publish(ev("create", `/keep/${i}`));
   await b.journal.flush();
   const nextBase = `seg-${String(b.journal.head + 1).padStart(15, "0")}`;
-  const blockers = [path.join(dir, `${nextBase}.jsonl`), path.join(dir, `${nextBase}.jsonl.gz`)];
+  const blockers = [path.join(dir, `${nextBase}.jsonl`), path.join(dir, `${nextBase}.jsonl.gz`), path.join(dir, `${nextBase}.jsonl.zst`)];
   for (const p of blockers) fs.mkdirSync(p);
   const sub = await b.subscribe(new Filter({ prefix: ["/keep"] }), b.cursorOf(0), "socket");
   assert.equal(sub.state, "replay");
@@ -1324,4 +1325,86 @@ test("subscriberBody: falls back to sub.next() when nextChunk is absent", async 
   }
   assert.equal(Buffer.concat(chunks).toString("utf8"), "{\"a\":1}\n{\"a\":2}\n");
   assert.equal(closed, true);
+});
+
+test("journal: zstd flush, clean restart/reopen (scanTail), multi-frame seek replay, early stop, failed flush, and legacy gzip upgrade", async () => {
+  const dir = tmp();
+  const j = new Journal({ dir, node: "n1", ringEvents: 2, flushMs: 5000 });
+  await j.open();
+  for (let i = 1; i <= 12; i++) {
+    j.write(i, 1000 + i, encodeEvent({ node: "n1", cursor: `n1:${j.epoch}:${i}`, time: 1000 + i, kind: "create", dir: false, path: "/" + "z".repeat(70_000) }));
+    if (i % 4 === 0) await j.flush();
+  }
+  const zstFiles = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl.zst"));
+  assert.equal(zstFiles.length, 1, "expected zstd compressed segment on Node 26");
+
+  // Seek-point replay across multiple zstd frames without skipping or repeating boundaries.
+  for (const after of [0, 3, 4, 5, 7, 8, 9]) {
+    const got: number[] = [];
+    for await (const chunk of j.read(after, 12)) {
+      for (const line of chunk.toString("utf8").trimEnd().split("\n")) got.push(lineSeq(Buffer.from(line)));
+    }
+    assert.deepEqual(got, Array.from({ length: 12 - after }, (_, k) => after + k + 1));
+  }
+
+  // Early replay stop mid-stream leaves no unhandled error.
+  let early = 0;
+  for await (const chunk of j.read(0, 12)) {
+    early += chunk.length;
+    break;
+  }
+  assert.ok(early > 0);
+
+  // Clean close writes zstdEpoch metadata; reopen continues the same epoch via scanTail.
+  const epoch = j.epoch;
+  await j.close();
+  const meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8")) as Record<string, unknown>;
+  assert.equal(meta.zstdEpoch, epoch);
+  assert.equal(meta.epoch, undefined);
+  assert.equal(meta.gzipEpoch, undefined);
+
+  const j2 = new Journal({ dir, node: "n1", ringEvents: 2, flushMs: 5000 });
+  await j2.open();
+  assert.equal(j2.epoch, epoch, "reopen must continue zstdEpoch cleanly");
+  assert.equal(j2.head, 12);
+  // Append another frame after reopen and verify full replay from seq 0..16.
+  for (let i = 13; i <= 16; i++) {
+    j2.write(i, 1000 + i, encodeEvent({ node: "n1", cursor: `n1:${j2.epoch}:${i}`, time: 1000 + i, kind: "create", dir: false, path: "/" + "z".repeat(70_000) }));
+  }
+  await j2.flush();
+  assert.deepEqual(await readAll(j2, 0, 16), Array.from({ length: 16 }, (_, k) => 1001 + k));
+
+  // Failed flush on zstd segment throws JournalGap("lost") on read.
+  const fh = (j2 as unknown as { fh: { write: (...a: unknown[]) => Promise<unknown> } }).fh;
+  assert.ok(fh);
+  fh.write = async () => { throw Object.assign(new Error("disk full"), { code: "ENOSPC" }); };
+  for (let i = 17; i <= 20; i++) {
+    j2.write(i, 1000 + i, encodeEvent({ node: "n1", cursor: `n1:${j2.epoch}:${i}`, time: 1000 + i, kind: "create", dir: false, path: "/" + "z".repeat(70_000) }));
+  }
+  await assert.rejects(readAll(j2, 0, 20), (e: unknown) => e instanceof JournalGap && e.why === "lost");
+  await j2.close();
+
+  // Legacy gzipEpoch segment upgrades cleanly and remains readable.
+  const gzDir = tmp();
+  const gzEpoch = "legacygz1";
+  const line1 = encodeEvent({ node: "n1", cursor: `n1:${gzEpoch}:1`, time: 2001, kind: "create", dir: false, path: "/" + "g".repeat(20_000) });
+  const line2 = encodeEvent({ node: "n1", cursor: `n1:${gzEpoch}:2`, time: 2002, kind: "create", dir: false, path: "/" + "g".repeat(20_000) });
+  const m1 = gzipSync(line1);
+  const m2 = gzipSync(line2);
+  const segFile = "seg-000000000000001.jsonl.gz";
+  fs.writeFileSync(path.join(gzDir, segFile), Buffer.concat([m1, m2]));
+  fs.writeFileSync(path.join(gzDir, "meta.json"), JSON.stringify({
+    gzipEpoch: gzEpoch,
+    head: 2,
+    packed: { [segFile]: { stored: m1.length + m2.length, tail: m1.length, bytes: line1.length + line2.length, firstTime: 2001 } },
+    node: "n1",
+    clean: true,
+    covered: 2002,
+  }));
+  const upgraded = new Journal({ dir: gzDir, node: "n1", ringEvents: 1, flushMs: 5000 });
+  await upgraded.open();
+  assert.equal(upgraded.epoch, gzEpoch, "must continue legacy gzipEpoch cleanly");
+  assert.equal(upgraded.head, 2);
+  assert.deepEqual(await readAll(upgraded, 0, 2), [2001, 2002]);
+  await upgraded.close();
 });

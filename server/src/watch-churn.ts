@@ -139,56 +139,119 @@ export class WatchChurn {
     this.nextDue = Math.min(this.nextDue, entry.due, tree && !collapsed ? now + SECOND : Infinity);
   }
 
-  private heaviestRoot(exclude: string): string {
-    const counts = new Map<string, number>();
-    for (const p of this.queue.keys()) {
-      if (p === exclude) continue;
-      for (let a = p; a && a !== "/"; a = parent(a)) {
-        if (within(exclude, a)) continue;
-        counts.set(a, (counts.get(a) ?? 0) + 1);
-      }
-    }
-    let best = "";
-    let bestCount = 1;
-    for (const [a, count] of counts) {
-      if (count < 2) continue;
-      if (count > bestCount || (count === bestCount && a.length > best.length)) {
-        best = a;
-        bestCount = count;
-      }
-    }
-    if (best) return best;
-    const allCounts = new Map<string, number>();
-    for (const p of this.queue.keys()) {
-      for (let a = p; a && a !== "/"; a = parent(a)) {
-        allCounts.set(a, (allCounts.get(a) ?? 0) + 1);
-      }
-    }
-    for (const [a, count] of allCounts) {
-      if (count < 2) continue;
-      if (count > bestCount || (count === bestCount && a.length > best.length)) {
-        best = a;
-        bestCount = count;
-      }
-    }
-    return best || "/";
-  }
-
   private compact(now: number, exclude: string) {
     const target = Math.floor(this.capacity * 0.85);
     const maxIters = Math.max(1, Math.min(64, this.queue.size - target + 1));
     this.routes.clear();
-    for (let i = 0; i < maxIters && this.queue.size > target; i++) {
-      const before = this.queue.size;
-      const root = this.heaviestRoot(exclude);
-      if (this.queue.size <= this.capacity && within(exclude, root)) break;
+    const nonExcl = new Map<string, number>();
+    const excl = new Map<string, number>();
+    for (const p of this.queue.keys()) {
+      if (p === exclude) {
+        for (let a = p; a && a !== "/"; a = parent(a)) {
+          excl.set(a, (excl.get(a) ?? 0) + 1);
+        }
+        continue;
+      }
+      for (let a = p; a && a !== "/"; a = parent(a)) {
+        const map = within(exclude, a) ? excl : nonExcl;
+        map.set(a, (map.get(a) ?? 0) + 1);
+      }
+    }
+    const selected: string[] = [];
+    let simSize = this.queue.size;
+    const pickFrom = (map: Map<string, number>): [string, number] => {
+      let best = "";
+      let bestCount = 1;
+      for (const [a, count] of map) {
+        if (count < 2) continue;
+        if (selected.some((r) => within(a, r))) {
+          map.delete(a);
+          continue;
+        }
+        if (count > bestCount || (count === bestCount && a.length > best.length)) {
+          best = a;
+          bestCount = count;
+        }
+      }
+      return [best, bestCount];
+    };
+    for (let i = 0; i < maxIters && simSize > target; i++) {
+      let [root, count] = pickFrom(nonExcl);
+      let fromExcl = false;
+      if (!root) {
+        [root, count] = pickFrom(excl);
+        fromExcl = true;
+      }
+      if (!root) {
+        root = "/";
+        count = simSize;
+      }
+      if (simSize <= this.capacity && within(exclude, root)) break;
+      selected.push(root);
+      if (root === "/") {
+        simSize = 1;
+        break;
+      }
+      (fromExcl ? excl : nonExcl).delete(root);
+      const delta = count - 1;
+      if (delta <= 0) break;
+      simSize -= delta;
+      for (let a = parent(root); a && a !== "/"; a = parent(a)) {
+        const map = within(exclude, a) ? excl : nonExcl;
+        const prev = map.get(a);
+        if (prev !== undefined) {
+          const next = prev - delta;
+          if (next < 2) map.delete(a);
+          else map.set(a, next);
+        }
+      }
+    }
+    if (!selected.length) return;
+    for (const root of selected) {
       const rate = this.hot.get(root) ?? this.rates.get(root) ?? { start: now, last: now, events: HOT + 1, level: 3, streak: 0 };
       rate.last = now;
       rate.level = Math.max(rate.level, 3);
       if (!this.hot.has(root) && this.hot.size >= this.capacity) this.hot.delete(this.hot.keys().next().value!);
       this.hot.set(root, rate);
-      this.put(root, now, rate.level, true, undefined, true);
-      if (this.queue.size >= before || root === "/") break;
+      this.collapsed++;
+    }
+    const roots = selected.filter((r, idx) => !selected.some((other, j) => j !== idx && within(r, other)));
+    const maximal = new Map<string, Entry>();
+    const windows = new Map<string, number>();
+    const pressure = now < this.slowUntil || this.queue.size * 2 >= this.capacity || this.hot.size > 1;
+    for (const root of roots) {
+      const rate = this.hot.get(root)!;
+      const window = Math.min(this.cap, WINDOWS[Math.min(WINDOWS.length - 1, rate.level + Number(pressure && rate.level > 0))]!);
+      windows.set(root, window);
+      maximal.set(root, { first: now, due: now + window, tree: true, collapsed: true, members: new Set() });
+    }
+    const hasRoot = maximal.has("/");
+    for (const [child, e] of this.queue) {
+      let owner: Entry | undefined;
+      if (hasRoot) {
+        owner = maximal.get("/");
+      } else {
+        for (let a = child; a && a !== "/"; a = parent(a)) {
+          const candidate = maximal.get(a);
+          if (candidate) { owner = candidate; break; }
+        }
+      }
+      if (!owner) continue;
+      owner.first = Math.min(owner.first, e.first);
+      this.queue.delete(child);
+      if (e.members) {
+        this.members -= e.members.size;
+        for (const member of e.members) this.include(owner, member);
+      } else if (e.tree) {
+        this.members -= owner.members?.size ?? 0;
+        delete owner.members;
+      } else this.include(owner, child);
+    }
+    for (const [root, entry] of maximal) {
+      entry.due = entry.first + windows.get(root)!;
+      this.queue.set(root, entry);
+      this.capAt = Math.min(this.capAt, entry.first + this.cap);
+      this.nextDue = Math.min(this.nextDue, entry.due);
     }
   }
 
@@ -346,7 +409,7 @@ export class WatchChurn {
         }
       }
     }
-    const trees: string[] = [], paths: string[] = [];
+    const trees: string[] = [], memberPaths: string[] = [], coldPaths: string[] = [];
     this.nextDue = this.capAt = Infinity;
     for (const [p, r] of this.hot) if (now < r.last || now - r.last >= SECOND) this.hot.delete(p);
     for (const [p, e] of this.queue) {
@@ -363,8 +426,52 @@ export class WatchChurn {
       this.queue.delete(p);
       if (e.members) {
         this.members -= e.members.size;
-        for (const member of e.members) paths.push(member);
-      } else (e.tree ? trees : paths).push(p);
+        for (const member of e.members) memberPaths.push(member);
+      } else (e.tree ? trees : coldPaths).push(p);
+    }
+    let paths = coldPaths;
+    if (!force && batchCold && paths.length >= 64) {
+      const counts = new Map<string, number>();
+      for (const p of paths) {
+        for (let a = p; a && a !== "/"; a = parent(a)) {
+          counts.set(a, (counts.get(a) ?? 0) + 1);
+        }
+      }
+      while (paths.length >= 64) {
+        let best = "";
+        let bestCount = 15;
+        for (const [a, count] of counts) {
+          if (count < 16) continue;
+          if (count > bestCount || (count === bestCount && a.length > best.length)) {
+            best = a;
+            bestCount = count;
+          }
+        }
+        if (!best) break;
+        if (!trees.some((t) => within(best, t))) trees.push(best);
+        const next: string[] = [];
+        for (const p of paths) {
+          if (within(p, best)) {
+            for (let a = p; a && a !== "/"; a = parent(a)) {
+              const c = (counts.get(a) ?? 0) - 1;
+              if (c <= 0) counts.delete(a);
+              else counts.set(a, c);
+            }
+          } else {
+            next.push(p);
+          }
+        }
+        paths = next;
+      }
+    }
+    if (memberPaths.length) {
+      if (trees.length) {
+        for (const p of memberPaths) {
+          if (!trees.some((t) => within(p, t))) paths.push(p);
+        }
+      } else {
+        for (const p of memberPaths) paths.push(p);
+      }
     }
     if (force) this.batchAfter = 0;
     else if (batchCold && (trees.length || paths.length)) this.batchAfter = now + this.settleMs;
