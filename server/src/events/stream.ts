@@ -7,15 +7,17 @@ export function subscriberBody(sub: Subscriber, signal?: AbortSignal): ReadableS
   return new ReadableStream<Uint8Array>(
     {
       async pull(ctl) {
-        const batch = await sub.next();
-        if (!batch) {
+        const chunk = typeof sub.nextChunk === "function"
+          ? await sub.nextChunk()
+          : await sub.next().then((b) => (b ? (b.length === 1 ? b[0] : Buffer.concat(b)) : null));
+        if (!chunk) {
           signal?.removeEventListener("abort", done);
           sub.close();
           ctl.close();
           return;
         }
-        // one chunk per batch: the lines were encoded once for everybody, this joins the references
-        ctl.enqueue(batch.length === 1 ? batch[0]! : Buffer.concat(batch));
+        // one chunk per batch: the lines were encoded once for everybody
+        ctl.enqueue(chunk);
       },
       cancel() {
         done();

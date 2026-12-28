@@ -15,7 +15,7 @@ export interface DirFeed {
 
 export class DirWatchers implements DirFeed {
   private map = new Map<string, Set<() => void>>();
-  private off: () => void;
+  private off: (() => void) | undefined;
   private offStopped: () => void;
   count = 0;
 
@@ -24,16 +24,23 @@ export class DirWatchers implements DirFeed {
     private bus: EventBus,
     private covers: (virtual: string) => boolean,
   ) {
-    this.off = bus.listen((e) => this.event(e));
+    // Only attach to the bus while at least one folder watch is active so idle
+    // agents do not invoke a no-op listener on every filesystem event.
     // the kernel watcher stopped: no folder is kept current any more. Every watcher is told (it may have missed changes) and dropped, so the callers
     // fall back to their own way of noticing changes (the index to a watch of its own or the folder's modification time)
     this.offStopped = bus.onStopped(() => this.dropAll());
+  }
+
+  private detach() {
+    this.off?.();
+    this.off = undefined;
   }
 
   private dropAll() {
     const sets = [...this.map.values()];
     this.map.clear();
     this.count = 0;
+    this.detach();
     for (const set of sets) for (const cb of [...set]) cb();
   }
 
@@ -59,11 +66,13 @@ export class DirWatchers implements DirFeed {
     if (!set) this.map.set(virtual, (set = new Set()));
     set.add(cb);
     this.count++;
+    if (!this.off) this.off = this.bus.listen((e) => this.event(e));
     return () => {
       const s = this.map.get(virtual);
       if (!s?.delete(cb)) return;
       this.count--;
       if (!s.size) this.map.delete(virtual);
+      if (!this.count) this.detach();
     };
   }
 
@@ -72,7 +81,7 @@ export class DirWatchers implements DirFeed {
   }
 
   close() {
-    this.off();
+    this.detach();
     this.offStopped();
     this.map.clear();
     this.count = 0;

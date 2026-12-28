@@ -41,7 +41,9 @@ struct R {
 
 static const unsigned char DIRH[8] = "DIRHANDL";
 static const unsigned char DIRH2[8] = "DIRHAND2";
-static const unsigned char *const HANDLES[] = {DIRH, DIRH2, (const unsigned char *)"DIRHGONE", (const unsigned char *)"DIRHOUTS", (const unsigned char *)"DIRHNEWH", (const unsigned char *)"DIRHLOST"};
+static const unsigned char DIRH3[8] = "DIRHAND3";
+static const unsigned char DIRH4[8] = "DIRHAND4";
+static const unsigned char *const HANDLES[] = {DIRH, DIRH2, (const unsigned char *)"DIRHGONE", (const unsigned char *)"DIRHOUTS", (const unsigned char *)"DIRHNEWH", (const unsigned char *)"DIRHLOST", DIRH3, DIRH4};
 static int fsid[2] = {1, 2};
 
 static void prime_h(const char *path, const unsigned char *handle) {
@@ -166,6 +168,24 @@ int main(int argc, char **argv) {
 		ov.fd = FAN_NOFD;
 		handle(&ov);
 		ev1(FAN_CREATE, "b"); /* a miss now: the cache was dropped, and the lookup fails */
+		stats_emit();
+	} else if (!strcmp(sc, "dir-rename-cache")) {
+		/* Rename /work/moved -> /work/dest: /work/moved/sub is invalidated,
+		 * while /work/moved2 (prefix collision) and /other stay cached. */
+		prime_h("/work/moved/sub", DIRH2);
+		prime_h("/work/moved2", DIRH3);
+		prime_h("/other", DIRH4);
+		struct R mv[2] = {
+			{FAN_EVENT_INFO_TYPE_OLD_DFID_NAME, "moved", 8, 8, 0, 0},
+			{FAN_EVENT_INFO_TYPE_NEW_DFID_NAME, "dest", 8, 8, 0, 0},
+		};
+		feed(FAN_RENAME | FAN_ONDIR, 2, mv);
+		struct R r_sub = {FAN_EVENT_INFO_TYPE_DFID_NAME, "a", 8, 8, 0, 1};
+		struct R r_sib = {FAN_EVENT_INFO_TYPE_DFID_NAME, "b", 8, 8, 0, 6};
+		struct R r_oth = {FAN_EVENT_INFO_TYPE_DFID_NAME, "c", 8, 8, 0, 7};
+		feed(FAN_CREATE, 1, &r_sub); /* must miss (invalidated) */
+		feed(FAN_CREATE, 1, &r_sib); /* must hit */
+		feed(FAN_CREATE, 1, &r_oth); /* must hit */
 		stats_emit();
 	} else if (!strcmp(sc, "rename-held")) {
 		ev1(FAN_MODIFY, "a"); /* reported */

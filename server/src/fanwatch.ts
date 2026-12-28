@@ -1,4 +1,5 @@
 import { WatchChurn } from "./watch-churn.ts";
+import { isAscii } from "node:buffer";
 import { spawn as nodeSpawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { EventEmitter } from "node:events";
@@ -6,8 +7,76 @@ import type { Readable } from "node:stream";
 import { countMountExclusions, listMounts, readMountRoots, type Mount } from "./mounts.ts";
 import { isReservedName } from "./paths.ts";
 import type { EventBus } from "./events/bus.ts";
+import type { OwnStateCheck } from "./events/own-state.ts";
 import type { NewEvent } from "./events/types.ts";
 import { sizeExcluder } from "./size-exclude.ts";
+
+const B_RESERVED = Buffer.from("/.filedeck-", "latin1");
+const B_SLASH = Buffer.from("/", "latin1");
+const PARENT_CACHE_SIZE = 512;
+const PARENT_CACHE_MASK = PARENT_CACHE_SIZE - 1;
+
+interface ParentSlot {
+  bytes: Buffer;
+  str: string;
+  gen: number;
+  count: number;
+}
+
+/** Check whether an ASCII buffer contains any byte < 0x20 other than LF (0x0a) or TAB (0x09), scanning 4 bytes per iteration. */
+function hasCtrlExceptLfTab(buf: Buffer): boolean {
+  const len = buf.length;
+  let i = 0;
+  const mis = buf.byteOffset & 3;
+  if (mis) {
+    const head = Math.min(len, 4 - mis);
+    for (; i < head; i++) {
+      const c = buf[i]!;
+      if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
+    }
+  }
+  const n32 = (len - i) >>> 2;
+  if (n32 > 0) {
+    const u32 = new Uint32Array(buf.buffer, buf.byteOffset + i, n32);
+    for (let j = 0; j < n32; j++) {
+      const w = u32[j]!;
+      if (((w - 0x20202020) & ~w & 0x80808080) !== 0) {
+        const b = i + (j << 2);
+        let c = buf[b]!;
+        if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
+        c = buf[b + 1]!;
+        if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
+        c = buf[b + 2]!;
+        if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
+        c = buf[b + 3]!;
+        if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
+      }
+    }
+    i += n32 << 2;
+  }
+  for (; i < len; i++) {
+    const c = buf[i]!;
+    if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
+  }
+  return false;
+}
+
+function bufMatchAt(buf: Buffer, off: number, needle: Buffer): boolean {
+  const nlen = needle.length;
+  if (buf[off + nlen - 1] !== needle[nlen - 1]) return false;
+  for (let i = 0; i < nlen - 1; i++) {
+    if (buf[off + i] !== needle[i]) return false;
+  }
+  return true;
+}
+
+function hashBufSlice(buf: Buffer, start: number, end: number): number {
+  let h = 2166136261;
+  for (let i = start; i < end; i++) {
+    h = Math.imul(h ^ buf[i]!, 16777619);
+  }
+  return h;
+}
 
 /**
  * Keeps the size store current from kernel change notifications (fanotify, via the small native helper
@@ -63,7 +132,7 @@ export interface FanWatchOptions {
    * The agent's own state files (the event journal, the stores): a change there is not published, else every write of the journal would be an event that
    * is written to the journal. Gets an agent path; true = leave the entry out (see events/own-state.ts: it must be the agent's own folder, not a name alike).
    */
-  ignorePath?: (virtual: string) => boolean;
+  ignorePath?: OwnStateCheck;
   /**
    * Maximum per-path debounce window. Zero selects legacy settle/modify timings.
    */
@@ -136,18 +205,18 @@ const RECONCILE_MS = 30_000;
 
 /** Agent virtual path of a helper path (as the helper's mount namespace sees it, i.e. under the agent root), or null outside the root or inside a trash store. */
 export function mapPath(root: string, hostPath: string): string | null {
-  if (!hostPath.startsWith("/")) return null;
+  if (hostPath.charCodeAt(0) !== 47) return null;
   let v: string;
   if (root === "/") v = hostPath;
   else if (hostPath === root) v = "/";
   else if (hostPath.charCodeAt(root.length) === 47 && hostPath.startsWith(root)) v = hostPath.slice(root.length);
   else return null;
-  // All reserved names start with a dot. Only materialise candidate
-  // components, including a final component without a trailing slash.
-  for (let i = v.indexOf("."); i >= 0; i = v.indexOf(".", i + 1)) {
-    if (v.charCodeAt(i - 1) !== 47) continue;
-    const end = v.indexOf("/", i);
-    if (isReservedName(v.slice(i, end < 0 ? undefined : end))) return null;
+  // All reserved names (.filedeck-trash, .filedeck-work, .filedeck-work-*) start with "/.filedeck-".
+  if (v.includes("/.filedeck-")) {
+    for (let i = v.indexOf("/.filedeck-"); i >= 0; i = v.indexOf("/.filedeck-", i + 11)) {
+      const end = v.indexOf("/", i + 1);
+      if (isReservedName(v.slice(i + 1, end < 0 ? undefined : end))) return null;
+    }
   }
   return v;
 }
@@ -207,6 +276,7 @@ export class FanWatch {
   private committing = false;
   private dirtyMax: number;
   private excluded: (virtual: string) => boolean;
+  private hasExclude: boolean;
   private sizeStats: SizeWriteStats = { commits: 0, dirtyPaths: 0, lastDirtyPaths: 0, excludedEvents: 0, collapsed: 0, commitSeconds: 0 };
   private reconcileTimer: NodeJS.Timeout | null = null;
   private reconciling = false;
@@ -233,6 +303,13 @@ export class FanWatch {
   /** when the watcher last stopped seeing events (0 = it has not stopped since it last was ready) */
   private gapFrom = 0;
 
+  /** Reused per-chunk parent touch aggregator for adaptive mode (avoids redundant WatchChurn walks per chunk). */
+  private chunkTouches = new Map<string, number>();
+  /** Fixed-size direct-mapped parent path cache (zero string alloc and zero Map lookup for hot directories). */
+  private parentCache: (ParentSlot | undefined)[] = new Array(PARENT_CACHE_SIZE);
+  private dirtySlots: ParentSlot[] = [];
+  private chunkGen = 0;
+
   constructor(
     private store: ChangeSink,
     private o: FanWatchOptions,
@@ -242,6 +319,7 @@ export class FanWatch {
     this.commitMs = Math.max(0, o.commitMs ?? 0);
     this.dirtyMax = Math.max(16, o.dirtyMax ?? 2000);
     this.churn = new WatchChurn(this.commitMs, this.dirtyMax, this.settleMs);
+    this.hasExclude = (o.exclude?.length ?? 0) > 0;
     this.excluded = sizeExcluder(o.exclude ?? []); // already memoised
   }
 
@@ -312,18 +390,145 @@ export class FanWatch {
         this.restartTimer = setTimeout(() => void this.start(), this.backoff);
         this.restartTimer.unref();
       });
-      let buf = "";
-      p.stdout?.setEncoding?.("utf8");
+      let carry: Buffer | null = null;
+      const root = this.o.root;
+      const rootIsSlash = root === "/";
+      const rootBuf = Buffer.from(root, "utf8");
+      const rootLen = rootBuf.length;
       p.stdout?.on("data", (d: string | Buffer) => {
-        buf += d;
+        const raw = typeof d === "string" ? Buffer.from(d, "utf8") : d;
+        if (!raw.length) return;
+        const chunk = carry ? Buffer.concat([carry, raw], carry.length + raw.length) : raw;
+        carry = null;
+        const now = Date.now();
+        const ignore = this.o.ignorePath;
+        const bus = this.o.bus;
+        const busTime = bus && bus.now === Date.now ? now : undefined;
+        const batchChurn = this.commitMs > 0;
+        const hasExclude = this.hasExclude;
+        const cleanChunk = isAscii(chunk) && chunk.indexOf(0x5c) < 0 && chunk.indexOf(0x22) < 0 && chunk.indexOf(0x7f) < 0 && !hasCtrlExceptLfTab(chunk);
+        const chunkHasTab = cleanChunk && chunk.indexOf(0x09) >= 0;
+        const hasReserved = cleanChunk && chunk.indexOf(B_RESERVED) >= 0;
+        const maybeOwn = ignore ? (cleanChunk && ignore.hasCandidate ? ignore.hasCandidate(chunk) : true) : false;
+        const gen = ++this.chunkGen;
         let start = 0;
-        let i;
-        while ((i = buf.indexOf("\n", start)) >= 0) {
-          this.line(buf.slice(start, i));
+        let i: number;
+        while ((i = chunk.indexOf(0x0a, start)) >= 0) {
+          // Fast-path clean ASCII entry lines (C/D/M/W/A) directly on raw Buffer offsets.
+          // Move lines (`R`) carry a TAB separator and fall through to `this.line(...)` without
+          // disabling the fast path for the rest of the chunk.
+          if (cleanChunk && i - start > 4 && chunk[start + 1] === 0x20 && chunk[start + 3] === 0x20) {
+            const kc = chunk[start]!;
+            const dc = chunk[start + 2]!;
+            const kindIdx =
+              kc === 87 ? 0 // W -> close_write
+              : kc === 67 ? 1 // C -> create
+              : kc === 68 ? 2 // D -> delete
+              : kc === 77 ? 3 // M -> modify
+              : kc === 65 ? 4 // A -> attrib
+              : -1;
+            if (kindIdx >= 0 && (dc === 102 || dc === 100)) {
+              const pStart = start + 4;
+              if (chunkHasTab) {
+                const tabAt = chunk.indexOf(0x09, pStart);
+                if (tabAt >= 0 && tabAt < i) {
+                  if (this.dirtySlots.length || this.chunkTouches.size) this.flushChunkTouches(now);
+                  this.line(chunk.toString("utf8", start, i));
+                  start = i + 1;
+                  continue;
+                }
+              }
+              const pLen = i - pStart;
+              let vpBuf: Buffer | null = null;
+              let vpStart = 0;
+              let vpEnd = 0;
+              if (chunk[pStart] === 0x2f) {
+                if (rootIsSlash) {
+                  vpBuf = chunk;
+                  vpStart = pStart;
+                  vpEnd = i;
+                } else if (pLen === rootLen && bufMatchAt(chunk, pStart, rootBuf)) {
+                  vpBuf = B_SLASH;
+                  vpStart = 0;
+                  vpEnd = 1;
+                } else if (pLen > rootLen && chunk[pStart + rootLen] === 0x2f && bufMatchAt(chunk, pStart, rootBuf)) {
+                  vpBuf = chunk;
+                  vpStart = pStart + rootLen;
+                  vpEnd = i;
+                }
+              }
+              start = i + 1;
+              if (!vpBuf) continue;
+              let vStr: string | undefined;
+              if (hasReserved) {
+                const hit = vpBuf.indexOf(B_RESERVED, vpStart);
+                if (hit >= 0 && hit < vpEnd) {
+                  vStr = vpBuf.toString("latin1", vpStart, vpEnd);
+                  if (!mapPath("/", vStr)) continue;
+                }
+              }
+              if (maybeOwn) {
+                vStr ??= vpBuf.toString("latin1", vpStart, vpEnd);
+                if (ignore!(vStr)) continue;
+              }
+              const dir = dc === 100;
+              bus?.publishEntryBuf(kindIdx, dir, vpBuf, vpStart, vpEnd, busTime);
+              if (batchChurn) {
+                let lastSlash = vpEnd - 1;
+                while (lastSlash > vpStart && vpBuf[lastSlash] !== 0x2f) lastSlash--;
+                const parEnd = lastSlash <= vpStart ? vpStart + 1 : lastSlash;
+                if (!hasExclude && !this.parked.size && (!dir || kc === 77)) {
+                  const parLen = parEnd - vpStart;
+                  const idx = hashBufSlice(vpBuf, vpStart, parEnd) & PARENT_CACHE_MASK;
+                  const slot = this.parentCache[idx];
+                  if (slot && slot.bytes.length === parLen && bufMatchAt(vpBuf, vpStart, slot.bytes)) {
+                    if (slot.gen === gen) slot.count++;
+                    else {
+                      slot.gen = gen;
+                      slot.count = 1;
+                      this.dirtySlots.push(slot);
+                    }
+                  } else {
+                    if (slot && slot.gen === gen) {
+                      this.chunkTouches.set(slot.str, (this.chunkTouches.get(slot.str) ?? 0) + slot.count);
+                      slot.gen = 0;
+                    }
+                    const bytes = Buffer.from(vpBuf.subarray(vpStart, parEnd));
+                    const fresh: ParentSlot = { bytes, str: bytes.toString("latin1"), gen, count: 1 };
+                    this.parentCache[idx] = fresh;
+                    this.dirtySlots.push(fresh);
+                  }
+                } else {
+                  const parent = parEnd === vpStart + 1 ? "/" : vpBuf.toString("latin1", vpStart, parEnd);
+                  const exclParent = hasExclude && this.excluded(parent);
+                  let kept = !exclParent;
+                  if (!exclParent && (!this.parked.size || !this.parked.has(parent))) {
+                    this.chunkTouches.set(parent, (this.chunkTouches.get(parent) ?? 0) + 1);
+                  }
+                  if (dir && kc !== 77) {
+                    vStr ??= vpBuf.toString("latin1", vpStart, vpEnd);
+                    const exclSelf = hasExclude && this.excluded(vStr);
+                    if (!exclSelf) {
+                      kept = true;
+                      if (!this.parked.size || !this.parked.has(vStr)) this.chunkTouches.set(vStr, (this.chunkTouches.get(vStr) ?? 0) + 1);
+                    }
+                  }
+                  if (!kept) this.sizeStats.excludedEvents++;
+                }
+              } else {
+                vStr ??= vpBuf.toString("latin1", vpStart, vpEnd);
+                this.touch(vStr, dir, kc === 77);
+              }
+              continue;
+            }
+          }
+          if ((chunk[start] === 0x21 || chunk[start] === 0x23) && (this.dirtySlots.length || this.chunkTouches.size)) this.flushChunkTouches(now);
+          this.line(chunk.toString("utf8", start, i));
           start = i + 1;
         }
-        buf = start > 0 ? buf.slice(start) : buf;
-        if (buf.length > 65_536) buf = ""; // no helper line is this long
+        if (this.dirtySlots.length || this.chunkTouches.size) this.flushChunkTouches(now);
+        const rem = chunk.length - start;
+        if (rem > 0 && rem <= 65_536) carry = Buffer.from(chunk.subarray(start));
         // the store is behind: stop reading until it has taken what is in flight
         if (this.inflight >= 4 && p.stdout?.pause) {
           p.stdout.pause();
@@ -620,6 +825,9 @@ export class FanWatch {
     this.reconcileTimer = null;
     this.buf.clear();
     this.churn.clear();
+    this.chunkTouches.clear();
+    this.dirtySlots.length = 0;
+    this.parentCache.fill(undefined);
     this.retry = [];
     this.blocked = undefined;
     this.parked = new Set();
@@ -696,8 +904,27 @@ export class FanWatch {
       return;
     }
     if (!v || this.o.ignorePath?.(v)) return;
-    this.publish({ kind: KIND_OF[kind as keyof typeof KIND_OF], dir, path: v });
+    this.o.bus?.publishEntry(KIND_OF[kind as keyof typeof KIND_OF], dir, v);
     this.touch(v, dir, kind === "M");
+  }
+
+  private flushChunkTouches(now: number) {
+    for (let i = 0; i < this.dirtySlots.length; i++) {
+      const slot = this.dirtySlots[i]!;
+      if (slot.gen !== 0) {
+        this.churn.observe(slot.str, now, slot.count);
+        slot.gen = 0;
+      }
+    }
+    this.dirtySlots.length = 0;
+    if (this.chunkTouches.size) {
+      for (const [p, count] of this.chunkTouches) {
+        this.churn.observe(p, now, count);
+      }
+      this.chunkTouches.clear();
+    }
+    this.sizeStats.collapsed = this.churn.collapsed;
+    if (!(this.timer && this.timerAt <= this.churn.nextAt)) this.ensureTimer();
   }
 
   private touch(v: string, dir: boolean, modify: boolean) {
@@ -815,6 +1042,9 @@ export class FanWatch {
     this.since = this.lostAt = Math.max(this.since, Date.now());
     this.buf.clear();
     this.churn.clear();
+    this.chunkTouches.clear();
+    this.dirtySlots.length = 0;
+    this.parentCache.fill(undefined);
     this.retry = [];
     this.blocked = undefined;
     this.parked = new Set();

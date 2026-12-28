@@ -135,7 +135,9 @@ const RING_STEP_MS = 60_000;
 
 export class PressureWatcher {
   private readonly o: PressureWatcherOptions & { minGapMs: number; mountsMs: number; now: () => number };
+  private readonly realClock: boolean;
   private fsList: Fs[] = [];
+  private singleRoot: Fs | undefined = undefined;
   private mounts = new MountIndex<Fs>();
   private mountsAt = 0;
   private loading?: Promise<void>;
@@ -146,8 +148,12 @@ export class PressureWatcher {
 
   constructor(o: PressureWatcherOptions) {
     this.o = { minGapMs: 10_000, mountsMs: 60_000, now: Date.now, ...o };
+    this.realClock = this.o.now === Date.now;
     // The listener looks up only the components of the changed path. It starts nothing while the list is empty.
-    this.off = o.bus.listen((e) => this.event(e));
+    const listener = Object.assign((e: Matchable) => this.event(e), {
+      onEntryBuf: (buf: Buffer, start: number, end: number) => this.eventBuf(buf, start, end),
+    });
+    this.off = o.bus.listen(listener);
   }
 
   close(): void {
@@ -181,6 +187,7 @@ export class PressureWatcher {
       }
       for (const f of old.values()) if (![...byDev.values()].includes(f)) f.trail.clear();
       this.fsList = [...byDev.values()].sort((a, b) => b.path.length - a.path.length);
+      this.singleRoot = this.fsList.length === 1 && this.fsList[0]!.path === "/" ? this.fsList[0] : undefined;
       this.mounts = new MountIndex();
       for (const f of this.fsList) this.mounts.add(f.path, f);
       // the thresholds of a filesystem: the first configured path that lies on it, else the default
@@ -199,7 +206,20 @@ export class PressureWatcher {
   }
 
   private find(p: string): Fs | undefined {
-    return this.mounts.find(p);
+    return this.singleRoot ?? this.mounts.find(p);
+  }
+
+  private eventBuf(buf: Buffer, start: number, end: number): void {
+    if (this.closed) return;
+    const f = this.singleRoot ?? this.mounts.findBuf(buf, start, end);
+    if (!f) {
+      if (!this.loading && (!this.fsList.length || this.o.now() - this.mountsAt >= this.o.mountsMs)) {
+        const p = buf.toString("utf8", start, end);
+        void this.loadMounts().then(() => this.place(p)).catch(() => undefined);
+      }
+      return;
+    }
+    this.touch(f);
   }
 
   private event(e: Matchable): void {
@@ -209,7 +229,10 @@ export class PressureWatcher {
     const f = this.find(e.path);
     if (!f) {
       // no filesystem is known yet (the first event), or the table is old: read it, then place this change
-      if (!this.loading && (!this.fsList.length || this.o.now() - this.mountsAt >= this.o.mountsMs)) void this.loadMounts().then(() => this.place(e.path as string)).catch(() => undefined);
+      if (!this.loading && (!this.fsList.length || this.o.now() - this.mountsAt >= this.o.mountsMs)) {
+        const p = e.path;
+        void this.loadMounts().then(() => this.place(p)).catch(() => undefined);
+      }
       return;
     }
     this.touch(f);
@@ -236,9 +259,12 @@ export class PressureWatcher {
 
   /** A change on `f`: sample now when the gap allows it, else make sure that one trailing sample comes at the end of the gap. */
   private touch(f: Fs): void {
-    const now = this.o.now();
     f.dirty = true;
     if (f.sampling) return;
+    // With a real clock and a trailing timer already armed for the end of the gap,
+    // repeated burst events on this filesystem need neither Date.now() nor re-arming.
+    if (this.realClock && f.trail.due !== undefined) return;
+    const now = this.o.now();
     const due = f.lastAt + this.o.minGapMs;
     if (now >= due) void this.sample(f);
     else f.trail.arm(due);
