@@ -145,7 +145,7 @@ export const enGB = {
   "signin.sharedEnded.continue": "Continue to FileDeck",
   "signin.sharedEnded.closeError": "Could not close the shared connection.",
   "signin.sharedConfirm.title": "Open this shared view from {origin}?",
-  "signin.sharedExpired": "This shared connection is no longer active.",
+  "signin.sharedExpired": "This sharing token has expired or been revoked.",
 
   // App workspace, header & sidebar
   "app.checkingServer": "Checking server support…",
@@ -243,7 +243,7 @@ export const enGB = {
 
   // Proof fields
   "proof.method.password": "Password",
-  "proof.method.key": "SSH key",
+  "proof.method.key": "Key file",
   "proof.password": "Password",
   "proof.keyFile": "Key file",
   "proof.keyNote": "The key stays on this device. Only a signature is sent.",
@@ -1015,7 +1015,8 @@ export const enGB = {
   "cmp.applyAndCompare": "Apply and compare",
   "cmp.statusAria": "Compare status",
   "cmp.queuedAnnounce": "Comparison queued",
-  "cmp.incompleteAnnounce": "The comparison is incomplete: {count} path(s) skipped",
+  "cmp.incompleteAnnounceOne": "The comparison is incomplete: {count} path was skipped",
+  "cmp.incompleteAnnounceMany": "The comparison is incomplete: {count} paths were skipped",
   "cmp.doneAnnounce": "Comparison done",
   "cmp.queuedBehindOne": "Queued behind {count} job",
   "cmp.queuedBehindMany": "Queued behind {count} jobs",
@@ -2080,6 +2081,7 @@ export const enGB = {
   "share.err.expired": "This sharing token has expired or been revoked.",
   "share.err.unavailable": "This sharing token is unavailable. Scan the QR code again.",
   "share.err.invalidConnection": "Invalid FileDeck connection.",
+  "share.err.openFailed": "Could not open the shared connection.",
 
   "obj.readOnlyStore": "This object store is read only",
   "obj.readOnlySource": "This source is read only for you",

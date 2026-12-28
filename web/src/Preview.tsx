@@ -14,7 +14,7 @@ import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { ConfirmDialog } from "./Dialogs";
 import { downloadConfirmPrompt, type DownloadConfirm } from "./download";
 import { useViewAs } from "./viewAs";
-import { useI18n } from "./i18n";
+import { t as translate, useI18n } from "./i18n";
 import * as Ic from "lucide-react";
 
 const ModelView = lazy(() => import("./ModelView").then((m) => ({ default: m.ModelView })));
@@ -38,10 +38,10 @@ function Text({ url, path }: { url: string; path: string }) {
       })
       .then(setT)
       .catch((e: Error) => {
-        if (e.name !== "AbortError") setErr(e.message || t("pv.loadFailed"));
+        if (e.name !== "AbortError") setErr(e.message || translate("pv.loadFailed"));
       });
     return () => ctl.abort();
-  }, [url, t]);
+  }, [url]);
   if (err) return <div className="pad"><Message kind="error">{err}</Message></div>;
   if (text === null) return <SkeletonLines lines={10} />;
   if (text.length === 0) return <pre className="pv-text" />;

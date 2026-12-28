@@ -370,6 +370,9 @@ function Sidebar({ nodesState, current, onOpen, onTrash, footer, phone, drawer, 
           );
         })}
       </nav>
+      <div className="phone-only side-lang">
+        <LanguageSwitcher />
+      </div>
       {footer}
     </aside>
     {!phone && <div

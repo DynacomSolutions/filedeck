@@ -147,7 +147,7 @@ export const th: MessageCatalogue = {
   "signin.sharedEnded.continue": "ไปยัง FileDeck",
   "signin.sharedEnded.closeError": "ไม่สามารถปิดการเชื่อมต่อที่แชร์ได้",
   "signin.sharedConfirm.title": "เปิดมุมมองที่แชร์นี้จาก {origin} หรือไม่?",
-  "signin.sharedExpired": "การเชื่อมต่อที่แชร์นี้หมดอายุหรือไม่สามารถใช้งานได้แล้ว",
+  "signin.sharedExpired": "โทเค็นการแชร์นี้หมดอายุหรือถูกเพิกถอนแล้ว",
 
   // App workspace, header & sidebar
   "app.checkingServer": "กำลังตรวจสอบการรองรับของเซิร์ฟเวอร์…",
@@ -245,7 +245,7 @@ export const th: MessageCatalogue = {
 
   // Proof fields
   "proof.method.password": "รหัสผ่าน",
-  "proof.method.key": "คีย์ SSH",
+  "proof.method.key": "ไฟล์คีย์",
   "proof.password": "รหัสผ่าน",
   "proof.keyFile": "ไฟล์คีย์",
   "proof.keyNote": "คีย์จะอยู่บนอุปกรณ์นี้เท่านั้น ระบบจะส่งเพียงลายเซ็นดิจิทัล",
@@ -1017,7 +1017,8 @@ export const th: MessageCatalogue = {
   "cmp.applyAndCompare": "นำไปใช้และเปรียบเทียบ",
   "cmp.statusAria": "สถานะการเปรียบเทียบ",
   "cmp.queuedAnnounce": "เข้าคิวเปรียบเทียบแล้ว",
-  "cmp.incompleteAnnounce": "การเปรียบเทียบไม่สมบูรณ์: ข้าม {count} เส้นทาง",
+  "cmp.incompleteAnnounceOne": "การเปรียบเทียบไม่สมบูรณ์: ข้าม {count} เส้นทาง",
+  "cmp.incompleteAnnounceMany": "การเปรียบเทียบไม่สมบูรณ์: ข้าม {count} เส้นทาง",
   "cmp.doneAnnounce": "เปรียบเทียบเสร็จสิ้น",
   "cmp.queuedBehindOne": "รอคิวต่อจาก {count} งาน",
   "cmp.queuedBehindMany": "รอคิวต่อจาก {count} งาน",
@@ -2082,6 +2083,7 @@ export const th: MessageCatalogue = {
   "share.err.expired": "โทเค็นการแชร์นี้หมดอายุหรือถูกเพิกถอนแล้ว",
   "share.err.unavailable": "โทเค็นการแชร์นี้ไม่พร้อมใช้งาน โปรดสแกนคิวอาร์โค้ดอีกครั้ง",
   "share.err.invalidConnection": "การเชื่อมต่อ FileDeck ไม่ถูกต้อง",
+  "share.err.openFailed": "ไม่สามารถเปิดการเชื่อมต่อที่แชร์ได้",
 
   "obj.readOnlyStore": "ออบเจกต์สโตร์นี้อ่านได้อย่างเดียว",
   "obj.readOnlySource": "แหล่งข้อมูลนี้อ่านได้อย่างเดียวสำหรับคุณ",

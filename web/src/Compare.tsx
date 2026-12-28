@@ -1044,7 +1044,7 @@ export function CompareInfo() {
       {err && <p className="side-cmp-err" role="alert">{err}</p>}
       {/* Fixed two-line block while running and after, so the sidebar does not jump as numbers change. */}
       {/* Announced only when the state changes (queued, comparing, done); the numbers below change too often to be read out. */}
-      <p className="visually-hidden" role="status">{running ? (job?.state === "queued" ? t("cmp.queuedAnnounce") : t("cmp.comparing")) : s?.finishedAt ? (s.incomplete ? t("cmp.incompleteAnnounce", { count: s.skipped?.count ?? "?" }) : t("cmp.doneAnnounce")) : ""}</p>
+      <p className="visually-hidden" role="status">{running ? (job?.state === "queued" ? t("cmp.queuedAnnounce") : t("cmp.comparing")) : s?.finishedAt ? (s.incomplete ? ((s.skipped?.count ?? 0) === 1 ? t("cmp.incompleteAnnounceOne", { count: 1 }) : t("cmp.incompleteAnnounceMany", { count: s.skipped?.count ?? "?" })) : t("cmp.doneAnnounce")) : ""}</p>
       <div className="side-cmp-run">
         {running && job?.state === "queued" && (
           <>

@@ -2,7 +2,7 @@ import { SkeletonLines } from "./Skeleton";
 import { useEffect, useId, useState } from "react";
 import { fileUrl } from "./api";
 import { MAX_ZIP, isEncryptedOffice, parseOffice, type Block, type OfficeDoc } from "./officeParse";
-import { useI18n } from "./i18n";
+import { t as translate, useI18n } from "./i18n";
 import * as Ic from "lucide-react";
 
 /** One block as an element; a paragraph that is a list item is rendered by `blocksOf` inside its list. */
@@ -53,7 +53,7 @@ export function OfficeView({ node, path, ext, size }: { node: string; path: stri
     setErr("");
     setSheet(0);
     setLocked(false);
-    if (size > MAX_ZIP) return void setErr(t("office.tooLarge", { mib: MAX_ZIP / 1024 / 1024 }));
+    if (size > MAX_ZIP) return void setErr(translate("office.tooLarge", { mib: MAX_ZIP / 1024 / 1024 }));
     fetch(fileUrl(node, path))
       .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((b) => {
@@ -61,11 +61,11 @@ export function OfficeView({ node, path, ext, size }: { node: string; path: stri
         const d = parseOffice(ext, b);
         if (live) setDoc(d);
       })
-      .catch((e: Error) => live && setErr(t("office.renderFailed", { message: e.message })));
+      .catch((e: Error) => live && setErr(translate("office.renderFailed", { message: e.message })));
     return () => {
       live = false;
     };
-  }, [node, path, ext, size, t]);
+  }, [node, path, ext, size]);
   if (locked) {
     return (
       <div className="pv-empty muted pv-locked" role="alert">

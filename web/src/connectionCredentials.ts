@@ -59,7 +59,7 @@ export async function readConnectionCredential(url: string): Promise<ConnectionC
 
 const HANDOFF = "#filedeck-share=";
 const HANDOFF_TIMEOUT = 15_000;
-const OPEN_FAILED = "Could not open the shared connection.";
+const openFailed = () => t("share.err.openFailed");
 
 export function redeemConnection(credential: ConnectionCredential): Promise<Response> {
   return fetch("/api/connections/share-session", {
@@ -75,7 +75,7 @@ export async function openSharedConnection(url: string): Promise<void> {
   const external = target.origin !== location.origin;
   // Open during the click so the browser can apply its usual popup rules.
   const popup = external ? window.open("about:blank", "_blank") : null;
-  if (external && !popup) throw new Error(OPEN_FAILED);
+  if (external && !popup) throw new Error(openFailed());
   // Disown the opener while the popup still contains only our synchronous about:blank.
   if (popup) popup.opener = null;
   const credential = await readConnectionCredential(url);
@@ -86,7 +86,7 @@ export async function openSharedConnection(url: string): Promise<void> {
   if (!popup) {
     const response = await redeemConnection(credential).catch(() => null);
     if (response?.status === 401) throw new Error(shareExpiredText());
-    if (!response?.ok) throw new Error(OPEN_FAILED);
+    if (!response?.ok) throw new Error(openFailed());
     if (target.href === location.href) location.reload();
     else location.assign(target.href);
     return;
@@ -99,7 +99,7 @@ export async function openSharedConnection(url: string): Promise<void> {
   const offer = window.setInterval(() => popup.postMessage({ type: "filedeck-share-offer", nonce }, target.origin), 250);
   const answer = await ready;
   window.clearInterval(offer);
-  if (!answer) throw new Error(OPEN_FAILED);
+  if (!answer) throw new Error(openFailed());
   // The browser checks the destination again at delivery, even if the tab has just navigated.
   popup.postMessage({ type: "filedeck-share-grant", nonce, credential }, target.origin);
 }

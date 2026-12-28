@@ -7,7 +7,7 @@ const MAX_HIGHLIGHT = 256 * 1024;
 import DOMPurify from "dompurify";
 import { Marked } from "marked";
 import { fileUrl } from "./api";
-import { useI18n } from "./i18n";
+import { t as translate, useI18n } from "./i18n";
 import * as Ic from "lucide-react";
 
 const MAX = 1024 * 1024;
@@ -118,10 +118,10 @@ export function MarkdownView({ node, path }: { node: string; path: string }) {
         setText(new TextDecoder().decode(b));
       })
       .catch((e: Error) => {
-        if (e.name !== "AbortError") setErr(e.message || t("pv.loadFailed"));
+        if (e.name !== "AbortError") setErr(e.message || translate("pv.loadFailed"));
       });
     return () => ctl.abort();
-  }, [node, path, t]);
+  }, [node, path]);
   const html = useMemo(() => (text === null ? "" : renderMarkdown(text, node, path.slice(0, path.lastIndexOf("/")) || "/")), [text, node, path]);
   const article = useRef<HTMLElement>(null);
   const tabs = useId();

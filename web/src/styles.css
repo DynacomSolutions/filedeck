@@ -1055,14 +1055,11 @@ kbd{background:var(--surface-3);box-shadow:var(--shadow-1)}
   .side.open,.jobs-panel.open{transform:none;visibility:visible;transition:transform var(--dur) var(--ease)}
   .drawer-back{display:block;position:fixed;left:0;right:0;bottom:0;top:calc(var(--vv-top,0px) + var(--hdr-h,44px));z-index:65;background:var(--overlay-scrim);animation:drawer-fade var(--dur) var(--ease)}
   @keyframes drawer-fade{from{opacity:0}}
-  /* the mark is centred on the full bar (inset 0 + auto margins, the bar padding does not shift it); at narrow widths it flows beside the drawer button so it never overlaps actions */
+  .site-header__actions .lang-seg--compact{display:none}
+  .side-lang{display:flex;padding:.45rem .7rem .6rem}
+  /* the mark is centred on the full bar (inset 0 + auto margins, the bar padding does not shift it) */
   .hdr-brand{display:flex;align-items:center;justify-content:center;position:absolute;inset-block:0;inset-inline:0;margin:auto;width:20px;height:20px;pointer-events:none}
   .site-header__inner{position:relative}
-  @media(max-width:480px){
-    .site-header__inner{gap:.35rem}
-    .site-header .site-header__actions{margin-left:auto;gap:.15rem}
-    .hdr-brand{position:static;margin:0;flex:none}
-  }
   @container hdr (max-width:280px){.hdr-brand{display:none}}
   /* a selection brings its actions into the middle of the bar: the mark gives way */
   .site-header__inner:has(.selbar-actions) .hdr-brand{display:none}
