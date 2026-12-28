@@ -170,8 +170,8 @@ int main(int argc, char **argv) {
 		ev1(FAN_CREATE, "b"); /* a miss now: the cache was dropped, and the lookup fails */
 		stats_emit();
 	} else if (!strcmp(sc, "dir-rename-cache")) {
-		/* Rename /work/moved -> /work/dest: /work/moved/sub is invalidated,
-		 * while /work/moved2 (prefix collision) and /other stay cached. */
+		/* Rename /work/moved -> /work/dest: directory renames clear the entire FID
+		 * cache so nested renames in one backlog can never resolve stale paths. */
 		prime_h("/work/moved/sub", DIRH2);
 		prime_h("/work/moved2", DIRH3);
 		prime_h("/other", DIRH4);
@@ -183,9 +183,9 @@ int main(int argc, char **argv) {
 		struct R r_sub = {FAN_EVENT_INFO_TYPE_DFID_NAME, "a", 8, 8, 0, 1};
 		struct R r_sib = {FAN_EVENT_INFO_TYPE_DFID_NAME, "b", 8, 8, 0, 6};
 		struct R r_oth = {FAN_EVENT_INFO_TYPE_DFID_NAME, "c", 8, 8, 0, 7};
-		feed(FAN_CREATE, 1, &r_sub); /* must miss (invalidated) */
-		feed(FAN_CREATE, 1, &r_sib); /* must hit */
-		feed(FAN_CREATE, 1, &r_oth); /* must hit */
+		feed(FAN_CREATE, 1, &r_sub); /* must miss (cache cleared) */
+		feed(FAN_CREATE, 1, &r_sib); /* must miss (cache cleared) */
+		feed(FAN_CREATE, 1, &r_oth); /* must miss (cache cleared) */
 		stats_emit();
 	} else if (!strcmp(sc, "rename-held")) {
 		ev1(FAN_MODIFY, "a"); /* reported */
