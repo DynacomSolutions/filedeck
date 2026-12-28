@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { constants, createGunzip, gzip, gunzip } from "node:zlib";
 import { randomBytes } from "node:crypto";
 import { formatCursor } from "./cursor.ts";
+import { isPlainAscii } from "./types.ts";
 
 /**
  * The event journal of one agent: a bounded, append-only record of the encoded event lines, so a subscriber that was away can read what it
@@ -80,7 +81,9 @@ export function journalLimit(requested: number, memMax: number): { bytes: number
   return requested > cap ? { bytes: cap, clamped: true } : { bytes: requested, clamped: false };
 }
 const DEFAULT_MAX_AGE = 24 * 3600_000;
-const FLUSH_BYTES = 256 * 1024;
+const FLUSH_BYTES = 512 * 1024;
+const STAGE_SIZE = FLUSH_BYTES + 16 * 1024;
+const MEM_STAGE_SIZE = 64 * 1024;
 const READ_CHUNK = 256 * 1024;
 
 /** The sequence number in a line that starts `{"cursor":"<node>:<epoch>:<seq>"`. */
@@ -99,19 +102,35 @@ export function lineSeq(line: Buffer, from = 0): number {
 }
 
 export class Journal {
-  epoch = "";
+  private _epoch = "";
+  private _cursorPrefix = "";
+  private _cursorPrefixPlain = true;
+  private _cursorPrefixBuf: Buffer = Buffer.alloc(0);
   private seq = 0;
   private segs: Segment[] = [];
-  // Consecutive sequence numbers address slots directly. Drop the buffer reference
-  // on byte eviction even when there are unused slots at the end of the ring.
-  private ring: ({ seq: number; time: number; line: Buffer } | undefined)[] = [];
+  // Consecutive sequence numbers address slots directly in parallel arrays
+  // (zero per-event wrapper object or subarray allocation). Drop the buffer
+  // reference on byte eviction even when there are unused slots at the end.
+  private ringSeq: Float64Array | null = null;
+  private ringTime: Float64Array | null = null;
+  private ringBuf: (Buffer | undefined)[] = [];
+  private ringOff: Int32Array | null = null;
+  private ringLen: Int32Array | null = null;
   private ringCount = 0;
-  private ringAt(seq: number) {
-    if (seq <= this.seq - this.ringCount || seq > this.seq) return;
-    return this.ring[seq % this.o.ringEvents];
+  private ringSlot(seq: number): number {
+    if (!this.ringCount || seq <= this.seq - this.ringCount || seq > this.seq) return -1;
+    return seq % this.o.ringEvents;
   }
   private ringBytes = 0;
-  private pending: Buffer[] = [];
+  // Append-only staging slab: encoded entry lines land directly inside `stageBuf`
+  // so `doFlush()` compresses one contiguous subarray without `Buffer.concat` or
+  // per-event `FastBuffer` allocations. `pendingChunks` holds rotated slabs or
+  // fallback pre-encoded lines when mixed with `write()`.
+  private stageBuf: Buffer | null = null;
+  private stageStart = 0;
+  private stageOff = 0;
+  private pendingChunks: Buffer[] = [];
+  private pendingCount = 0;
   private pendingBytes = 0;
   private pendingFirst = 0;
   private pendingLastTime = 0;
@@ -145,10 +164,37 @@ export class Journal {
       segmentBytes: o.segmentBytes ?? Math.max(4096, Math.min(64 * 1024 * 1024, Math.floor(maxBytes / 4))),
       ringEvents: o.ringEvents ?? 8192,
       ringBytes: o.ringBytes ?? 8 * 1024 * 1024,
-      flushMs: o.flushMs ?? 50,
+      flushMs: o.flushMs ?? 250,
       now: o.now ?? Date.now,
     };
     this.epoch = newEpoch();
+  }
+
+  get epoch(): string {
+    return this._epoch;
+  }
+
+  set epoch(v: string) {
+    this._epoch = v;
+    this._cursorPrefix = `${this.o.node}:${v}:`;
+    this._cursorPrefixPlain = isPlainAscii(this._cursorPrefix);
+    this._cursorPrefixBuf = Buffer.from(`{"cursor":"${this._cursorPrefix}`, "latin1");
+  }
+
+  get cursorPrefix(): string {
+    return this._cursorPrefix;
+  }
+
+  get cursorPrefixPlain(): boolean {
+    return this._cursorPrefixPlain;
+  }
+
+  get cursorPrefixBuf(): Buffer {
+    return this._cursorPrefixBuf;
+  }
+
+  get stageBuffer(): Buffer | null {
+    return this.stageBuf;
   }
 
   get dir(): string | null {
@@ -163,18 +209,20 @@ export class Journal {
   /** The oldest sequence number a reader can still get (head + 1 when the journal is empty). */
   get oldest(): number {
     if (this.segs.length) return this.segs[0]!.first;
-    if (this.pending.length) return this.pendingFirst; // (written but for the flush that is due)
+    if (this.pendingCount) return this.pendingFirst; // (written but for the flush that is due)
     return this.seq - this.ringCount + 1;
   }
 
   /** Time of the newest event on disk or in the ring (0 = none). */
   get lastTime(): number {
-    return Math.max(this.pendingLastTime, this.ringAt(this.seq)?.time ?? 0, this.segs.at(-1)?.lastTime ?? 0);
+    const slot = this.ringSlot(this.seq);
+    const rt = slot >= 0 && this.ringTime ? this.ringTime[slot]! : 0;
+    return Math.max(this.pendingLastTime, rt, this.segs.at(-1)?.lastTime ?? 0);
   }
 
   /** Entries held in memory (see EventBus.entries). */
   structureEntries(): Record<string, number> {
-    return { "journal.ring": this.ringCount, "journal.ringBytes": this.ringBytes, "journal.pending": this.pending.length, "journal.pendingBytes": this.pendingBytes, "journal.segments": this.segs.length };
+    return { "journal.ring": this.ringCount, "journal.ringBytes": this.ringBytes, "journal.pending": this.pendingCount, "journal.pendingBytes": this.pendingBytes, "journal.segments": this.segs.length };
   }
 
   /** the size limit in bytes */
@@ -188,7 +236,8 @@ export class Journal {
 
   /** Age in ms of the oldest event still held (0 = none). */
   get oldestAgeMs(): number {
-    const t = this.segs[0]?.firstTime || this.ringAt(this.seq - this.ringCount + 1)?.time || 0;
+    const slot = this.ringSlot(this.seq - this.ringCount + 1);
+    const t = this.segs[0]?.firstTime || (slot >= 0 && this.ringTime ? this.ringTime[slot]! : 0) || 0;
     return t ? Math.max(0, this.o.now() - t) : 0;
   }
 
@@ -367,10 +416,86 @@ export class Journal {
     }
   }
 
+  /** The next sequence number without allocating a wrapper object. */
+  nextSeq(): number {
+    return this.seq + 1;
+  }
+
   /** The cursor and sequence the next event gets. */
   next(): { seq: number; cursor: string } {
     const seq = this.seq + 1;
-    return { seq, cursor: formatCursor(this.o.node, this.epoch, seq) };
+    return { seq, cursor: `${this._cursorPrefix}${seq}` };
+  }
+
+  /** Ensure `stageBuffer` has at least `maxLen` bytes available and return the write offset, or -1 if `maxLen` exceeds slab capacity. */
+  prepareStage(maxLen: number): number {
+    const wantDisk = this.persistent && !this.closed && !this.dropping;
+    const cap = wantDisk ? STAGE_SIZE : MEM_STAGE_SIZE;
+    if (maxLen > cap) return -1;
+    if (!this.stageBuf || this.stageOff + maxLen > this.stageBuf.length) {
+      if (wantDisk && this.stageBuf && this.stageOff > this.stageStart) {
+        this.pendingChunks.push(this.stageBuf.subarray(this.stageStart, this.stageOff));
+      }
+      this.stageBuf = Buffer.allocUnsafe(cap);
+      this.stageStart = 0;
+      this.stageOff = 0;
+    }
+    return this.stageOff;
+  }
+
+  /** Commit `len` bytes just written into `stageBuffer` at the offset returned by `prepareStage`. */
+  commitStage(seq: number, time: number, len: number): void {
+    if (seq !== this.seq + 1) throw new Error("journal: events must be written in order");
+    const buf = this.stageBuf!;
+    const start = this.stageOff;
+    this.stageOff = start + len;
+    this.seq = seq;
+    this.appended++;
+    this.recordRing(seq, time, buf, start, len);
+    if (!this.persistent || this.closed || this.dropping) {
+      this.stageStart = this.stageOff;
+      return;
+    }
+    if (!this.pendingCount) this.pendingFirst = seq;
+    this.pendingCount++;
+    this.pendingBytes += len;
+    this.pendingLastTime = time;
+    if (this.pendingBytes >= FLUSH_BYTES) void this.flush();
+    else if (!this.timer) {
+      this.timer = setTimeout(() => void this.flush(), this.o.flushMs);
+      this.timer.unref();
+    }
+  }
+
+  private recordRing(seq: number, time: number, buf: Buffer, off: number, len: number): void {
+    const capacity = this.o.ringEvents;
+    if (capacity <= 0) return;
+    if (!this.ringSeq) {
+      this.ringSeq = new Float64Array(capacity);
+      this.ringTime = new Float64Array(capacity);
+      this.ringBuf = new Array<Buffer | undefined>(capacity);
+      this.ringOff = new Int32Array(capacity);
+      this.ringLen = new Int32Array(capacity);
+    }
+    while (this.ringCount && (this.ringCount >= capacity || this.ringBytes + len > this.o.ringBytes)) {
+      const i = (seq - this.ringCount--) % capacity;
+      const evicted = this.ringBuf[i];
+      if (evicted) {
+        this.ringBytes -= this.ringLen![i]!;
+        this.ringBuf[i] = undefined;
+        this.ringLen![i] = 0;
+      }
+    }
+    if (len <= this.o.ringBytes) {
+      const slot = seq % capacity;
+      this.ringSeq[slot] = seq;
+      this.ringTime![slot] = time;
+      this.ringBuf[slot] = buf;
+      this.ringOff![slot] = off;
+      this.ringLen![slot] = len;
+      this.ringCount++;
+      this.ringBytes += len;
+    }
   }
 
   /** Keep an event (the line the bus encoded with `next()`'s cursor). */
@@ -378,20 +503,15 @@ export class Journal {
     if (seq !== this.seq + 1) throw new Error("journal: events must be written in order");
     this.seq = seq;
     this.appended++;
-    const capacity = this.o.ringEvents;
-    while (this.ringCount && (this.ringCount >= capacity || this.ringBytes + line.length > this.o.ringBytes)) {
-      const i = (seq - this.ringCount--) % capacity;
-      this.ringBytes -= this.ring[i]!.line.length;
-      this.ring[i] = undefined;
-    }
-    if (capacity > 0 && line.length <= this.o.ringBytes) {
-      this.ring[seq % capacity] = { seq, time, line };
-      this.ringCount++;
-      this.ringBytes += line.length;
-    }
+    this.recordRing(seq, time, line, 0, line.length);
     if (!this.persistent || this.closed || this.dropping) return;
-    if (!this.pending.length) this.pendingFirst = seq;
-    this.pending.push(line);
+    if (this.stageBuf && this.stageOff > this.stageStart) {
+      this.pendingChunks.push(this.stageBuf.subarray(this.stageStart, this.stageOff));
+      this.stageStart = this.stageOff;
+    }
+    if (!this.pendingCount) this.pendingFirst = seq;
+    this.pendingChunks.push(line);
+    this.pendingCount++;
     this.pendingBytes += line.length;
     this.pendingLastTime = time;
     if (this.pendingBytes >= FLUSH_BYTES) void this.flush();
@@ -426,14 +546,32 @@ export class Journal {
   }
 
   private async doFlush(): Promise<void> {
-    if (!this.pending.length || !this.o.dir || this.dropping) return;
-    const lines = this.pending;
+    if (!this.pendingCount || !this.o.dir || this.dropping) return;
+    const count = this.pendingCount;
     const first = this.pendingFirst;
     const bytes = this.pendingBytes;
     const lastTime = this.pendingLastTime;
-    this.pending = [];
+    let data: Buffer;
+    if (this.pendingChunks.length === 0) {
+      data = this.stageBuf!.subarray(this.stageStart, this.stageOff);
+      this.stageStart = this.stageOff;
+    } else {
+      const chunks = this.pendingChunks;
+      this.pendingChunks = [];
+      if (this.stageBuf && this.stageOff > this.stageStart) {
+        chunks.push(this.stageBuf.subarray(this.stageStart, this.stageOff));
+        this.stageStart = this.stageOff;
+      }
+      data = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, bytes);
+    }
+    // Release nearly-spent slabs so subsequent flushes stay on the single-slice zero-copy path.
+    if (this.stageBuf && this.stageBuf.length - this.stageOff < FLUSH_BYTES / 2) {
+      this.stageBuf = null;
+      this.stageStart = 0;
+      this.stageOff = 0;
+    }
+    this.pendingCount = 0;
     this.pendingBytes = 0;
-    const data = lines.length === 1 ? lines[0]! : Buffer.concat(lines, bytes);
     let cur = this.segs.at(-1);
     // A small ready line must not keep the entire first busy segment plain.
     // Compress batches large enough to fill a zlib chunk. Continue each
@@ -474,9 +612,12 @@ export class Journal {
       cur.gzip.stored += bytesWritten;
     }
     cur.bytes += bytes;
-    cur.last = first + lines.length - 1;
+    cur.last = first + count - 1;
     cur.lastTime = lastTime;
-    if (!cur.firstTime) cur.firstTime = this.ringAt(first)?.time ?? lastTime;
+    if (!cur.firstTime) {
+      const fslot = this.ringSlot(first);
+      cur.firstTime = (fslot >= 0 && this.ringTime ? this.ringTime[fslot]! : 0) || lastTime;
+    }
     await this.trim();
   }
 
@@ -499,9 +640,19 @@ export class Journal {
     this.fh = null;
     for (const s of this.segs) await fsp.rm(s.file, { force: true });
     this.segs = [];
-    this.ring = [];
+    this.ringSeq = null;
+    this.ringTime = null;
+    this.ringBuf = [];
+    this.ringOff = null;
+    this.ringLen = null;
     this.ringCount = 0;
     this.ringBytes = 0;
+    this.stageBuf = null;
+    this.stageStart = 0;
+    this.stageOff = 0;
+    this.pendingChunks = [];
+    this.pendingCount = 0;
+    this.pendingBytes = 0;
     this.seq = 0;
     this.epoch = newEpoch();
     if (this.persistent) await this.writeMeta(false).catch((e) => this.fail(e));
@@ -521,26 +672,50 @@ export class Journal {
    */
   async *read(after: number, upTo: number): AsyncGenerator<Buffer> {
     if (after >= upTo) return;
-    const r0 = this.ringAt(this.seq - this.ringCount + 1);
-    if (r0 && after + 1 >= r0.seq) {
+    const firstSlot = this.ringSlot(this.seq - this.ringCount + 1);
+    if (firstSlot >= 0 && this.ringSeq && after + 1 >= this.ringSeq[firstSlot]!) {
       // Snapshot before yielding. Later writes may overwrite any live slot.
-      const wanted = [];
-      for (let seq = after + 1; seq <= Math.min(upTo, this.seq); seq++) wanted.push(this.ringAt(seq)!);
+      // Coalesce adjacent entries sharing the same staging slab into one slice.
+      const cap = this.o.ringEvents;
+      const endSeq = Math.min(upTo, this.seq);
+      const chunks: Buffer[] = [];
+      let expect = after + 1;
+      let curBuf: Buffer | undefined;
+      let curStart = 0;
+      let curEnd = 0;
+      for (let seq = expect; seq <= endSeq; seq++) {
+        const slot = seq % cap;
+        const buf = this.ringBuf[slot];
+        const len = this.ringLen![slot]!;
+        if (this.ringSeq[slot] !== expect || !buf || !len) throw new JournalGap("lost"); // (the ring is in order: a hole is never passed on silently)
+        const off = this.ringOff![slot]!;
+        if (buf === curBuf && off === curEnd) {
+          curEnd += len;
+        } else {
+          if (curBuf) chunks.push(curBuf.subarray(curStart, curEnd));
+          curBuf = buf;
+          curStart = off;
+          curEnd = off + len;
+        }
+        expect++;
+      }
+      if (curBuf) chunks.push(curBuf.subarray(curStart, curEnd));
       let batch: Buffer[] = [];
       let n = 0;
-      let expect = after + 1;
-      for (const r of wanted) {
-        if (r.seq !== expect) throw new JournalGap("lost"); // (the ring is in order: this cannot happen, and a hole is never passed on silently)
-        expect++;
-        batch.push(r.line);
-        n += r.line.length;
+      for (const c of chunks) {
+        if (!batch.length && c.length >= READ_CHUNK) {
+          yield c;
+          continue;
+        }
+        batch.push(c);
+        n += c.length;
         if (n >= READ_CHUNK) {
-          yield Buffer.concat(batch);
+          yield batch.length === 1 ? batch[0]! : Buffer.concat(batch, n);
           batch = [];
           n = 0;
         }
       }
-      if (batch.length) yield Buffer.concat(batch);
+      if (batch.length) yield batch.length === 1 ? batch[0]! : Buffer.concat(batch, n);
       return;
     }
     if (!this.persistent) throw new JournalGap("old");
@@ -634,17 +809,29 @@ export class Journal {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
-    this.pending = [];
+    this.stageBuf = null;
+    this.stageStart = 0;
+    this.stageOff = 0;
+    this.pendingChunks = [];
+    this.pendingCount = 0;
     this.pendingBytes = 0;
     // (a write that is already running is not stopped half way: it ends at its next check of `dropping`, and this waits for that, so nothing runs after this returns)
     await this.chain;
     await this.fh?.close().catch(() => {});
     this.fh = null;
     this.segs = [];
-    this.ring = [];
+    this.ringSeq = null;
+    this.ringTime = null;
+    this.ringBuf = [];
+    this.ringOff = null;
+    this.ringLen = null;
     this.ringCount = 0;
     this.ringBytes = 0;
-    this.pending = [];
+    this.stageBuf = null;
+    this.stageStart = 0;
+    this.stageOff = 0;
+    this.pendingChunks = [];
+    this.pendingCount = 0;
     this.pendingBytes = 0;
     this.seq = 0;
     this.epoch = newEpoch();

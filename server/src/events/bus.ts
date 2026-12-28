@@ -1,9 +1,18 @@
 import { FsError } from "../fsops.ts";
 import { formatCursor, parseCursor } from "./cursor.ts";
-import { Filter } from "./filter.ts";
+import { ENTRY_KIND_BIT, Filter } from "./filter.ts";
 import { Journal, JournalGap, lineSeq, type JournalOptions } from "./journal.ts";
-import { LabelRules } from "./labels.ts";
-import { CONTROL_KINDS, encodeEvent, laggedLine, pingLine, encodeLine, type Encoded, type Matchable, type NewEvent } from "./types.ts";
+import { LabelRules, type LabelEntry } from "./labels.ts";
+import { CONTROL_KINDS, encodeEntryFast, encodeEvent, isPlainAscii, laggedLine, pingLine, encodeLine, writeUintAscii, type Encoded, type EventKind, type Matchable, type NewEvent } from "./types.ts";
+
+const B_MID_TIME = Buffer.from('","time":', "latin1");
+export const ENTRY_KINDS = ["close_write", "create", "delete", "modify", "attrib"] as const;
+const ENTRY_KIND_BITS = [8, 1, 2, 4, 16] as const;
+
+export type BusListener = ((e: Matchable) => void) & {
+  /** Optional zero-allocation hook invoked for ordinary entry events from raw buffers. */
+  onEntryBuf?: (buf: Buffer, start: number, end: number) => void;
+};
 
 /**
  * The agent's event bus: one in-process point where the watcher's events enter (`publish`), get a cursor, are encoded once, are kept in the
@@ -48,12 +57,17 @@ type Staged = NewEvent & { time: number; labels?: Record<string, string>; fromLa
 const ADOPT_SLACK_MS = 2000;
 
 export class Subscriber {
-  private q: Buffer[] = [];
+  private qBuf: Buffer[] = [];
+  private qOff: number[] = [];
+  private qLen: number[] = [];
   private qSeq: number[] = [];
   private qBytes = 0;
   private waiter: (() => void) | null = null;
   private room: (() => void) | null = null;
-  private live: Encoded[] = [];
+  private liveBufs: Buffer[] = [];
+  private liveOffs: number[] = [];
+  private liveLens: number[] = [];
+  private liveSeqs: number[] = [];
   private liveBytes = 0;
   /** The journal holds the tail if it outgrows the in-memory hand-off. */
   private catchUp = false;
@@ -75,33 +89,101 @@ export class Subscriber {
 
   /** The bus offers each new event. */
   offer(e: Encoded): void {
+    this.offerFast(e.seq, e.time, e, e.line);
+  }
+
+  /** Hot-path offer: avoids allocating an Encoded wrapper when the subscriber is live. */
+  offerFast(seq: number, _time: number, m: Matchable, line: Buffer): void {
     if (this.state === "closed" || this.state === "closing") return;
     if (this.catchUp) return;
-    if (!this.filter.match(e)) {
+    if (!this.filter.match(m)) {
       // nothing is queued for an event the filter refuses; the resume point still moves when nothing is waiting before it
-      if (this.state === "live" && !this.q.length) this.delivered = e.seq;
+      if (this.state === "live" && !this.qBuf.length) this.delivered = seq;
       return;
     }
+    this.acceptSlice(seq, line, 0, line.length);
+  }
+
+  /** Zero-allocation hot-path offer for raw buffer entry events: queues `(stageBuf, lineStart, lineLen)` without slicing when unshared, or reuses `sharedLine` across multiple subscribers. */
+  offerEntryBuf(
+    seq: number,
+    kindBit: number,
+    dir: boolean,
+    vpBuf: Buffer,
+    vpStart: number,
+    vpEnd: number,
+    labels: Record<string, string> | undefined,
+    stageBuf: Buffer,
+    lineStart: number,
+    lineLen: number,
+    share: boolean,
+    sharedLine: Buffer | null,
+  ): Buffer | null {
+    if (this.state === "closed" || this.state === "closing") return sharedLine;
+    if (this.catchUp) return sharedLine;
+    if (!this.filter.matchEntryBuf(kindBit, dir, vpBuf, vpStart, vpEnd, labels)) {
+      if (this.state === "live" && !this.qBuf.length) this.delivered = seq;
+      return sharedLine;
+    }
+    if (!share) {
+      this.acceptSlice(seq, stageBuf, lineStart, lineLen);
+      return null;
+    }
+    const line = sharedLine ?? stageBuf.subarray(lineStart, lineStart + lineLen);
+    this.acceptSlice(seq, line, 0, line.length);
+    return line;
+  }
+
+  /** Zero-allocation hot-path offer when `Matchable` is already populated (string `commitEntry`). */
+  offerStageMatch(seq: number, m: Matchable, stageBuf: Buffer, lineStart: number, lineLen: number, share: boolean, sharedLine: Buffer | null): Buffer | null {
+    if (this.state === "closed" || this.state === "closing") return sharedLine;
+    if (this.catchUp) return sharedLine;
+    if (!this.filter.match(m)) {
+      if (this.state === "live" && !this.qBuf.length) this.delivered = seq;
+      return sharedLine;
+    }
+    if (!share) {
+      this.acceptSlice(seq, stageBuf, lineStart, lineLen);
+      return null;
+    }
+    const line = sharedLine ?? stageBuf.subarray(lineStart, lineStart + lineLen);
+    this.acceptSlice(seq, line, 0, line.length);
+    return line;
+  }
+
+  private acceptSlice(seq: number, buf: Buffer, off: number, len: number): void {
     if (this.state === "replay") {
-      this.live.push(e);
-      this.liveBytes += e.line.length;
+      this.liveBufs.push(buf);
+      this.liveOffs.push(off);
+      this.liveLens.push(len);
+      this.liveSeqs.push(seq);
+      this.liveBytes += len;
       if (this.liveBytes + this.qBytes > this.bus.maxQueueBytes) {
         // Resume from the end of the current snapshot instead of disconnecting
         // a reader that is draining it. Keep no second copy of that range.
-        this.live = [];
+        this.liveBufs = [];
+        this.liveOffs = [];
+        this.liveLens = [];
+        this.liveSeqs = [];
         this.liveBytes = 0;
         this.catchUp = true;
       }
       return;
     }
-    this.enqueue(e.line, e.seq);
+    this.enqueueSlice(buf, off, len, seq);
     if (this.qBytes > this.bus.maxQueueBytes) this.lag();
   }
 
   private enqueue(line: Buffer, seq: number) {
-    this.q.push(line);
+    this.enqueueSlice(line, 0, line.length, seq);
+  }
+
+  private enqueueSlice(buf: Buffer, off: number, len: number, seq: number) {
+    this.qBuf.push(buf);
+    this.qOff.push(off);
+    this.qLen.push(len);
     this.qSeq.push(seq);
-    this.qBytes += line.length;
+    this.qBytes += len;
     this.wake();
   }
 
@@ -114,10 +196,16 @@ export class Subscriber {
   /** The queue filled: drop it, say so, end the stream once that line is read. */
   private lag() {
     this.bus.droppedLagged++;
-    this.q = [laggedLine(this.bus.node, this.resumeCursor)];
+    const line = laggedLine(this.bus.node, this.resumeCursor);
+    this.qBuf = [line];
+    this.qOff = [0];
+    this.qLen = [line.length];
     this.qSeq = [0];
-    this.qBytes = this.q[0]!.length;
-    this.live = [];
+    this.qBytes = line.length;
+    this.liveBufs = [];
+    this.liveOffs = [];
+    this.liveLens = [];
+    this.liveSeqs = [];
     this.liveBytes = 0;
     this.state = "closing";
     this.room?.();
@@ -183,6 +271,12 @@ export class Subscriber {
             }
           }
           if (this.state !== "replay") return;
+          // Ensure the queue has room for `this.live` before transitioning to
+          // `live` so the handoff cannot immediately trip `lag()` on the next event.
+          if (!this.catchUp && this.qBytes > 0 && this.qBytes + this.liveBytes > this.bus.maxQueueBytes / 2) {
+            await this.waitRoom();
+            if (this.state !== "replay") return;
+          }
           after = head;
           head = this.bus.journal.head;
         } while (this.catchUp);
@@ -191,14 +285,19 @@ export class Subscriber {
       if (this.state !== "replay") return;
       if (!(e instanceof JournalGap)) throw e;
       this.catchUp = false;
-      this.live = [];
+      this.liveBufs = [];
+      this.liveOffs = [];
+      this.liveLens = [];
+      this.liveSeqs = [];
       this.liveBytes = 0;
       head = this.bus.journal.head;
       // the journal was lost while it was read: the `reset` comes before the `ready` line, so the `ready` that is still waiting in the queue is put after it
       // (one that the reader took already stays where it was, and `ready` follows the reset again)
-      const at = ready ? this.q.indexOf(ready) : -1;
+      const at = ready ? this.qBuf.indexOf(ready) : -1;
       if (at >= 0) {
-        this.q.splice(at, 1);
+        this.qBuf.splice(at, 1);
+        this.qOff.splice(at, 1);
+        this.qLen.splice(at, 1);
         this.qSeq.splice(at, 1);
         this.qBytes -= ready!.length;
       }
@@ -208,16 +307,22 @@ export class Subscriber {
     if (this.state !== "replay") return;
     // events that came while the journal was read follow, in order, with nothing between
     this.state = "live";
-    const live = this.live;
-    this.live = [];
+    const bufs = this.liveBufs;
+    const offs = this.liveOffs;
+    const lens = this.liveLens;
+    const seqs = this.liveSeqs;
+    this.liveBufs = [];
+    this.liveOffs = [];
+    this.liveLens = [];
+    this.liveSeqs = [];
     this.liveBytes = 0;
-    for (const e of live) this.enqueue(e.line, e.seq);
+    for (let i = 0; i < bufs.length; i++) this.enqueueSlice(bufs[i]!, offs[i]!, lens[i]!, seqs[i]!);
   }
 
   private accepts(line: Buffer): boolean {
     if (this.filter.empty) return true;
     try {
-      return this.filter.matchLine(line.toString("utf8"));
+      return this.filter.matchLineBuffer(line);
     } catch {
       return false;
     }
@@ -246,45 +351,126 @@ export class Subscriber {
   /** The next lines to send, or null once the stream is over. A `ping` comes when nothing happened for the ping time. */
   async next(): Promise<Buffer[] | null> {
     for (;;) {
-      if (this.q.length) {
-        const batch = this.q;
+      if (this.qBuf.length) {
+        const bufs = this.qBuf;
+        const offs = this.qOff;
+        const lens = this.qLen;
         const seqs = this.qSeq;
-        this.q = [];
+        this.qBuf = [];
+        this.qOff = [];
+        this.qLen = [];
         this.qSeq = [];
         this.qBytes = 0;
-        if (this.pendingReset && batch.includes(this.pendingReset.line)) {
+        if (this.pendingReset && bufs.includes(this.pendingReset.line)) {
           this.delivered = this.pendingReset.head;
           this.pendingReset = undefined;
         }
-        for (const s of seqs) if (s > this.delivered) this.delivered = s;
-        this.sent += batch.length;
+        const n = bufs.length;
+        const out = new Array<Buffer>(n);
+        for (let i = 0; i < n; i++) {
+          const s = seqs[i]!;
+          if (s > this.delivered) this.delivered = s;
+          const b = bufs[i]!;
+          const o = offs[i]!;
+          const l = lens[i]!;
+          out[i] = o === 0 && l === b.length ? b : b.subarray(o, o + l);
+        }
+        this.sent += n;
         this.room?.();
-        return batch;
+        return out;
       }
       if (this.state === "closing" || this.state === "closed") return null;
-      await new Promise<void>((res) => {
-        const t = setTimeout(() => {
-          this.waiter = null;
-          // all that came so far was looked at: the ping's cursor lets a client with a narrow filter resume from here
-          if (this.state === "live") this.enqueue(this.bus.pingLine(), this.bus.journal.head);
-          res();
-        }, this.bus.pingMs);
-        t.unref();
-        this.waiter = () => {
-          clearTimeout(t);
-          res();
-        };
-      });
+      await this.waitEvent();
     }
+  }
+
+  /** Coalesced single-Buffer variant of `next()` for socket and HTTP transports: avoids per-line FastBuffer slices and Buffer.concat overhead. */
+  async nextChunk(): Promise<Buffer | null> {
+    for (;;) {
+      if (this.qBuf.length) {
+        const bufs = this.qBuf;
+        const offs = this.qOff;
+        const lens = this.qLen;
+        const seqs = this.qSeq;
+        const total = this.qBytes;
+        this.qBuf = [];
+        this.qOff = [];
+        this.qLen = [];
+        this.qSeq = [];
+        this.qBytes = 0;
+        if (this.pendingReset && bufs.includes(this.pendingReset.line)) {
+          this.delivered = this.pendingReset.head;
+          this.pendingReset = undefined;
+        }
+        const n = bufs.length;
+        for (let i = 0; i < n; i++) {
+          const s = seqs[i]!;
+          if (s > this.delivered) this.delivered = s;
+        }
+        this.sent += n;
+        this.room?.();
+        if (n === 1) {
+          const b = bufs[0]!;
+          const o = offs[0]!;
+          const l = lens[0]!;
+          return o === 0 && l === b.length ? b : b.subarray(o, o + l);
+        }
+        // Zero-copy fast path when every queued slice is contiguous in the same staging buffer.
+        const b0 = bufs[0]!;
+        const start0 = offs[0]!;
+        let cur = start0 + lens[0]!;
+        let contiguous = true;
+        for (let i = 1; i < n; i++) {
+          if (bufs[i] !== b0 || offs[i] !== cur) {
+            contiguous = false;
+            break;
+          }
+          cur += lens[i]!;
+        }
+        if (contiguous) return b0.subarray(start0, cur);
+        const out = Buffer.allocUnsafe(total);
+        let p = 0;
+        for (let i = 0; i < n; i++) {
+          const o = offs[i]!;
+          const l = lens[i]!;
+          bufs[i]!.copy(out, p, o, o + l);
+          p += l;
+        }
+        return out;
+      }
+      if (this.state === "closing" || this.state === "closed") return null;
+      await this.waitEvent();
+    }
+  }
+
+  private waitEvent(): Promise<void> {
+    return new Promise<void>((res) => {
+      const t = setTimeout(() => {
+        this.waiter = null;
+        // all that came so far was looked at: the ping's cursor lets a client with a narrow filter resume from here
+        if (this.state === "live") this.enqueue(this.bus.pingLine(), this.bus.journal.head);
+        res();
+      }, this.bus.pingMs);
+      t.unref();
+      this.waiter = () => {
+        clearTimeout(t);
+        res();
+      };
+    });
   }
 
   /** End the stream after `line`: what is queued is dropped. */
   endWith(line: Buffer): void {
     if (this.state === "closed") return;
-    this.q = [line];
+    this.qBuf = [line];
+    this.qOff = [0];
+    this.qLen = [line.length];
     this.qSeq = [0];
     this.qBytes = line.length;
-    this.live = [];
+    this.liveBufs = [];
+    this.liveOffs = [];
+    this.liveLens = [];
+    this.liveSeqs = [];
     this.liveBytes = 0;
     this.state = "closing";
     this.room?.();
@@ -295,9 +481,14 @@ export class Subscriber {
   close(): void {
     if (this.state === "closed") return;
     this.state = "closed";
-    this.q = [];
+    this.qBuf = [];
+    this.qOff = [];
+    this.qLen = [];
     this.qSeq = [];
-    this.live = [];
+    this.liveBufs = [];
+    this.liveOffs = [];
+    this.liveLens = [];
+    this.liveSeqs = [];
     this.bus.remove(this);
     this.room?.();
     this.wake();
@@ -313,7 +504,8 @@ export class EventBus {
   readonly replayStallMs: number;
   now: () => number;
   private subs = new Set<Subscriber>();
-  private listeners = new Set<(e: Matchable) => void>();
+  private listeners = new Set<BusListener>();
+  private rawListeners = 0;
   private stopListeners = new Set<() => void>();
   private releasing: Promise<void> | undefined;
   private stage: Staged[] = [];
@@ -322,6 +514,15 @@ export class EventBus {
   private timer: NodeJS.Timeout | undefined;
   private waiters: ((ok: boolean) => void)[] = [];
   private readonly o: BusOptions;
+  private readonly nodePlain: boolean;
+  private readonly nodePart: string;
+  private readonly kindDirBufs: Buffer[];
+  private lastTimeVal = -1;
+  private readonly midTimeRaw = Buffer.allocUnsafe(36);
+  private midTimeSlice: Buffer = B_MID_TIME;
+  private readonly scratch: Matchable = { kind: "create", dir: false, path: undefined, from: undefined, labels: undefined, fromLabels: undefined };
+  private inScratch = false;
+  private lagSample = 0;
   private _ready = false;
   private _unwatched: string[] | undefined;
   // counters for /metrics (counts only)
@@ -337,9 +538,19 @@ export class EventBus {
   constructor(o: BusOptions) {
     this.o = o;
     this.node = o.node;
+    this.nodePlain = isPlainAscii(o.node);
+    this.nodePart = `,"node":"${o.node}","kind":"`;
+    this.kindDirBufs = [];
+    for (let i = 0; i < ENTRY_KINDS.length; i++) {
+      const k = ENTRY_KINDS[i]!;
+      this.kindDirBufs.push(
+        Buffer.from(`,"node":"${o.node}","kind":"${k}","dir":false,"path":"`, "latin1"),
+        Buffer.from(`,"node":"${o.node}","kind":"${k}","dir":true,"path":"`, "latin1"),
+      );
+    }
     this.now = o.now ?? Date.now;
     this.labels = o.labels ?? new LabelRules();
-    this.maxQueueBytes = o.maxQueueBytes ?? 1024 * 1024;
+    this.maxQueueBytes = o.maxQueueBytes ?? 4 * 1024 * 1024;
     this.pingMs = o.pingMs ?? 15_000;
     this.replayStallMs = o.replayStallMs ?? 30_000;
     this.journal = new Journal({ ...o.journal, node: o.node, now: this.now, log: o.log });
@@ -426,9 +637,176 @@ export class EventBus {
    * A listener sees every event the watcher publishes, at once and whether or not this process writes the journal (the folder feed of the compare index and
    * the live feed need the events of the kernel watcher also while another process is the writer). It runs before the filters of the subscribers.
    */
-  listen(fn: (e: Matchable) => void): () => void {
-    this.listeners.add(fn);
-    return () => void this.listeners.delete(fn);
+  listen(fn: BusListener): () => void {
+    if (!this.listeners.has(fn)) {
+      this.listeners.add(fn);
+      if (!fn.onEntryBuf) this.rawListeners++;
+    }
+    return () => {
+      if (this.listeners.delete(fn) && !fn.onEntryBuf) this.rawListeners--;
+    };
+  }
+
+  /**
+   * Zero-allocation hot path for clean ASCII native entry events (C/D/M/W/A) read
+   * directly from the helper pipe buffer. Writes JSON directly into the journal's
+   * staging slab and slices a `Buffer` only if a subscriber accepts the event.
+   */
+  publishEntryBuf(kindIdx: number, dir: boolean, vpBuf: Buffer, vpStart: number, vpEnd: number, time = this.now()): void {
+    if (this.state === "closed") return;
+    const kind = ENTRY_KINDS[kindIdx]!;
+    const le = this.labels.empty ? undefined : this.labels.entryBuf(vpBuf, vpStart, vpEnd);
+    const labels = le?.labels;
+    let pathStr: string | undefined;
+    if (this.listeners.size) {
+      if (this.rawListeners === 0) {
+        for (const l of this.listeners) {
+          try { l.onEntryBuf!(vpBuf, vpStart, vpEnd); } catch { /* isolate listener failures */ }
+        }
+      } else {
+        pathStr = vpBuf.toString("latin1", vpStart, vpEnd);
+        if (this.inScratch) {
+          const m: Matchable = { kind, dir, path: pathStr, labels };
+          for (const l of this.listeners) {
+            try {
+              if (l.onEntryBuf) l.onEntryBuf(vpBuf, vpStart, vpEnd);
+              else l(m);
+            } catch { /* isolate listener failures */ }
+          }
+        } else {
+          const m = this.scratch;
+          m.kind = kind;
+          m.dir = dir;
+          m.path = pathStr;
+          m.from = undefined;
+          m.labels = labels;
+          m.fromLabels = undefined;
+          this.inScratch = true;
+          try {
+            for (const l of this.listeners) {
+              try {
+                if (l.onEntryBuf) l.onEntryBuf(vpBuf, vpStart, vpEnd);
+                else l(m);
+              } catch { /* isolate listener failures */ }
+            }
+          } finally {
+            this.inScratch = false;
+          }
+        }
+      }
+    }
+    if (this.state === "serving") {
+      if (this.mayWrite()) {
+        if (this.nodePlain && this.journal.cursorPrefixPlain && Number.isFinite(time) && (!le || le.ascii)) {
+          const vpLen = vpEnd - vpStart;
+          const prefixBuf = this.journal.cursorPrefixBuf;
+          const kindDirBuf = this.kindDirBufs[kindIdx * 2 + (dir ? 1 : 0)]!;
+          const labelLen = le ? le.tailBuf.length : 3;
+          // 24 bytes headroom each for decimal seq and decimal time
+          const maxLen = prefixBuf.length + 24 + B_MID_TIME.length + 24 + kindDirBuf.length + vpLen + labelLen;
+          const off = this.journal.prepareStage(maxLen);
+          if (off >= 0) {
+            const dst = this.journal.stageBuffer!;
+            const seq = this.journal.nextSeq();
+            let p = off;
+            dst.set(prefixBuf, p);
+            p += prefixBuf.length;
+            p = writeUintAscii(dst, p, seq);
+            if (time !== this.lastTimeVal) {
+              this.lastTimeVal = time;
+              this.midTimeRaw.set(B_MID_TIME, 0);
+              const mtEnd = writeUintAscii(this.midTimeRaw, B_MID_TIME.length, time);
+              this.midTimeSlice = this.midTimeRaw.subarray(0, mtEnd);
+            }
+            dst.set(this.midTimeSlice, p);
+            p += this.midTimeSlice.length;
+            dst.set(kindDirBuf, p);
+            p += kindDirBuf.length;
+            vpBuf.copy(dst, p, vpStart, vpEnd);
+            p += vpLen;
+            if (le) {
+              dst.set(le.tailBuf, p);
+              p += le.tailBuf.length;
+            } else {
+              dst[p++] = 0x22;
+              dst[p++] = 0x7d;
+              dst[p++] = 0x0a;
+            }
+            const lineLen = p - off;
+            this.journal.commitStage(seq, time, lineLen);
+            this.events[kind] = (this.events[kind] ?? 0) + 1;
+            this.lastEventAt = time;
+            if (!this.subs.size) {
+              this.lagMs *= 0.9;
+              return;
+            }
+            const kindBit = ENTRY_KIND_BITS[kindIdx]!;
+            const sample = (this.lagSample++ & 63) === 0;
+            const t0 = sample ? performance.now() : 0;
+            const share = this.subs.size > 1;
+            let sharedLine: Buffer | null = null;
+            for (const sub of this.subs) {
+              sharedLine = sub.offerEntryBuf(seq, kindBit, dir, vpBuf, vpStart, vpEnd, labels, dst, off, lineLen, share, sharedLine);
+            }
+            if (sample) this.lagMs = Math.max(this.lagMs * 0.9, performance.now() - t0);
+            return;
+          }
+        }
+        return this.commitEntry(kind, dir, pathStr ?? vpBuf.toString("latin1", vpStart, vpEnd), time, le);
+      }
+      this.demote("this process is no longer the writer");
+    }
+    this.stage.push({ kind, dir, path: pathStr ?? vpBuf.toString("latin1", vpStart, vpEnd), time, labels });
+    this.arm();
+    const max = this.o.stageMax ?? 100_000;
+    if (this.stage.length > max) {
+      this.stage.splice(0, this.stage.length - max + 1000);
+      this.stageLost = true;
+    }
+    void this.advance();
+  }
+
+  /** Fast path for native entry events (C/D/M/W/A): avoids intermediate NewEvent/Staged/Matchable/Encoded objects. */
+  publishEntry(kind: "create" | "delete" | "modify" | "close_write" | "attrib", dir: boolean, path: string, time = this.now()): void {
+    if (this.state === "closed") return;
+    const le = this.labels.empty ? undefined : this.labels.entry(path);
+    const labels = le?.labels;
+    if (this.listeners.size) {
+      if (this.inScratch) {
+        const m: Matchable = { kind, dir, path, labels };
+        for (const l of this.listeners) {
+          try { l(m); } catch { /* isolate listener failures */ }
+        }
+      } else {
+        const m = this.scratch;
+        m.kind = kind;
+        m.dir = dir;
+        m.path = path;
+        m.from = undefined;
+        m.labels = labels;
+        m.fromLabels = undefined;
+        this.inScratch = true;
+        try {
+          for (const l of this.listeners) {
+            try { l(m); } catch { /* isolate listener failures */ }
+          }
+        } finally {
+          this.inScratch = false;
+        }
+      }
+    }
+    if (this.state === "serving") {
+      if (this.mayWrite()) return this.commitEntry(kind, dir, path, time, le);
+      this.demote("this process is no longer the writer");
+    }
+    this.stage.push({ kind, dir, path, time, labels });
+    this.arm();
+    const max = this.o.stageMax ?? 100_000;
+    if (this.stage.length > max) {
+      this.stage.splice(0, this.stage.length - max + 1000);
+      this.stageLost = true;
+    }
+    void this.advance();
   }
 
   /** The watcher saw a change. Never throws, never waits. */
@@ -436,27 +814,50 @@ export class EventBus {
     if (this.state === "closed") return;
     const time = ev.time ?? this.now();
     const control = CONTROL_KINDS.has(ev.kind);
-    const labels = ev.path !== undefined && !control ? this.labels.labels(ev.path) : undefined;
-    const fromLabels = ev.from !== undefined ? this.labels.labels(ev.from) : undefined;
-    const s: Staged = !control && ev.from === undefined && ev.kind !== "pressure" &&
-        !ev.scope && !ev.window && !ev.reason && !ev.unwatched
-      ? { kind: ev.kind, dir: ev.dir, path: ev.path, time, labels }
-      : { ...ev, time, labels, fromLabels: fromLabels === labels ? undefined : fromLabels };
+    const simple = !control && ev.from === undefined && ev.kind !== "pressure" &&
+      !ev.scope && !ev.window && !ev.reason && !ev.unwatched;
+    if (simple && ev.path !== undefined) {
+      return this.publishEntry(ev.kind as "create" | "delete" | "modify" | "close_write" | "attrib", !!ev.dir, ev.path, time);
+    }
+    const le = ev.path !== undefined && !control && !this.labels.empty ? this.labels.entry(ev.path) : undefined;
+    const fle = ev.from !== undefined && !this.labels.empty ? this.labels.entry(ev.from) : undefined;
+    const labels = le?.labels;
+    const fromLabels = fle?.labels === labels ? undefined : fle?.labels;
     if (this.listeners.size) {
-      const m: Matchable = { kind: s.kind, dir: !!s.dir, path: s.path, from: s.from, labels: s.labels, fromLabels: s.fromLabels };
-      for (const l of this.listeners) {
-        try { l(m); } catch { /* isolate listener failures */ }
+      if (this.inScratch) {
+        const m: Matchable = { kind: ev.kind, dir: !!ev.dir, path: ev.path, from: ev.from, labels, fromLabels };
+        for (const l of this.listeners) {
+          try { l(m); } catch { /* isolate listener failures */ }
+        }
+      } else {
+        const m = this.scratch;
+        m.kind = ev.kind;
+        m.dir = !!ev.dir;
+        m.path = ev.path;
+        m.from = ev.from;
+        m.labels = labels;
+        m.fromLabels = fromLabels;
+        this.inScratch = true;
+        try {
+          for (const l of this.listeners) {
+            try { l(m); } catch { /* isolate listener failures */ }
+          }
+        } finally {
+          this.inScratch = false;
+        }
       }
     }
+    const s: Staged = { ...ev, time, labels, fromLabels };
     if (this.state === "serving") {
       // the lease is checked at each event: a process that lost it writes nothing more
-      if (this.mayWrite()) return this.commit(s);
+      if (this.mayWrite()) return this.commit(s, le, fromLabels ? fle : undefined);
       this.demote("this process is no longer the writer");
     }
     this.stage.push(s);
     this.arm();
-    if (this.stage.length > (this.o.stageMax ?? 100_000)) {
-      this.stage.splice(0, this.stage.length - (this.o.stageMax ?? 100_000) + 1000);
+    const max = this.o.stageMax ?? 100_000;
+    if (this.stage.length > max) {
+      this.stage.splice(0, this.stage.length - max + 1000);
       this.stageLost = true;
     }
     void this.advance();
@@ -509,9 +910,98 @@ export class EventBus {
     this.releasing = this.journal.release().catch(() => {}).then(done);
   }
 
-  private commit(ev: Staged): void {
-    const { seq, cursor } = this.journal.next();
-    const line = encodeLine(ev, cursor, this.node);
+  private commitEntry(kind: EventKind, dir: boolean, path: string, time: number, le: LabelEntry | undefined): void {
+    const seq = this.journal.nextSeq();
+    const kindIdx = kind === "close_write" ? 0 : kind === "create" ? 1 : kind === "delete" ? 2 : kind === "modify" ? 3 : kind === "attrib" ? 4 : -1;
+    if (kindIdx >= 0 && this.nodePlain && this.journal.cursorPrefixPlain && Number.isFinite(time) && (!le || le.ascii) && isPlainAscii(path)) {
+      const prefixBuf = this.journal.cursorPrefixBuf;
+      const kindDirBuf = this.kindDirBufs[kindIdx * 2 + (dir ? 1 : 0)]!;
+      const labelLen = le ? le.tailBuf.length : 3;
+      const maxLen = prefixBuf.length + 24 + B_MID_TIME.length + 24 + kindDirBuf.length + path.length + labelLen;
+      const off = this.journal.prepareStage(maxLen);
+      if (off >= 0) {
+        const dst = this.journal.stageBuffer!;
+        let p = off;
+        dst.set(prefixBuf, p);
+        p += prefixBuf.length;
+        p = writeUintAscii(dst, p, seq);
+        if (time !== this.lastTimeVal) {
+          this.lastTimeVal = time;
+          this.midTimeRaw.set(B_MID_TIME, 0);
+          const mtEnd = writeUintAscii(this.midTimeRaw, B_MID_TIME.length, time);
+          this.midTimeSlice = this.midTimeRaw.subarray(0, mtEnd);
+        }
+        dst.set(this.midTimeSlice, p);
+        p += this.midTimeSlice.length;
+        dst.set(kindDirBuf, p);
+        p += kindDirBuf.length;
+        dst.write(path, p, path.length, "latin1");
+        p += path.length;
+        if (le) {
+          dst.set(le.tailBuf, p);
+          p += le.tailBuf.length;
+        } else {
+          dst[p++] = 0x22;
+          dst[p++] = 0x7d;
+          dst[p++] = 0x0a;
+        }
+        const lineLen = p - off;
+        this.journal.commitStage(seq, time, lineLen);
+        this.events[kind] = (this.events[kind] ?? 0) + 1;
+        this.lastEventAt = time;
+        if (!this.subs.size) {
+          this.lagMs *= 0.9;
+          return;
+        }
+        const m = this.scratch;
+        m.kind = kind;
+        m.dir = dir;
+        m.path = path;
+        m.from = undefined;
+        m.labels = le?.labels;
+        m.fromLabels = undefined;
+        const sample = (this.lagSample++ & 63) === 0;
+        const t0 = sample ? performance.now() : 0;
+        const share = this.subs.size > 1;
+        let sharedLine: Buffer | null = null;
+        for (const sub of this.subs) {
+          sharedLine = sub.offerStageMatch(seq, m, dst, off, lineLen, share, sharedLine);
+        }
+        if (sample) this.lagMs = Math.max(this.lagMs * 0.9, performance.now() - t0);
+        return;
+      }
+    }
+    const line =
+      (this.nodePlain && this.journal.cursorPrefixPlain
+        ? encodeEntryFast(this.journal.cursorPrefix, seq, time, this.nodePart, kind, dir, path, undefined, le, undefined)
+        : null) ?? encodeLine({ kind, dir, path, time, labels: le?.labels }, `${this.journal.cursorPrefix}${seq}`, this.node);
+    this.journal.write(seq, time, line);
+    this.events[kind] = (this.events[kind] ?? 0) + 1;
+    this.lastEventAt = time;
+    if (!this.subs.size) {
+      this.lagMs *= 0.9;
+      return;
+    }
+    const m = this.scratch;
+    m.kind = kind;
+    m.dir = dir;
+    m.path = path;
+    m.from = undefined;
+    m.labels = le?.labels;
+    m.fromLabels = undefined;
+    const sample = (this.lagSample++ & 63) === 0;
+    const t0 = sample ? performance.now() : 0;
+    for (const sub of this.subs) sub.offerFast(seq, time, m, line);
+    if (sample) this.lagMs = Math.max(this.lagMs * 0.9, performance.now() - t0);
+  }
+
+  private commit(ev: Staged, le?: LabelEntry, fle?: LabelEntry): void {
+    const seq = this.journal.nextSeq();
+    const line =
+      (ev.path !== undefined && !ev.scope && !ev.window && !ev.reason && !ev.unwatched && ev.kind !== "pressure" &&
+       this.nodePlain && this.journal.cursorPrefixPlain && (!ev.labels || le) && (!ev.fromLabels || fle)
+        ? encodeEntryFast(this.journal.cursorPrefix, seq, ev.time, this.nodePart, ev.kind, !!ev.dir, ev.path, ev.from, le, fle)
+        : null) ?? encodeLine(ev, `${this.journal.cursorPrefix}${seq}`, this.node);
     this.journal.write(seq, ev.time, line);
     this.events[ev.kind] = (this.events[ev.kind] ?? 0) + 1;
     if (ev.kind === "overflow") this.overflows++;
@@ -521,10 +1011,17 @@ export class EventBus {
       this.lagMs *= 0.9;
       return;
     }
-    const enc: Encoded = { seq, time: ev.time, kind: ev.kind, dir: !!ev.dir, path: ev.path, from: ev.from, labels: ev.labels, fromLabels: ev.fromLabels, line };
-    const t0 = performance.now();
-    for (const sub of this.subs) sub.offer(enc);
-    this.lagMs = Math.max(this.lagMs * 0.9, performance.now() - t0);
+    const m = this.scratch;
+    m.kind = ev.kind;
+    m.dir = !!ev.dir;
+    m.path = ev.path;
+    m.from = ev.from;
+    m.labels = ev.labels;
+    m.fromLabels = ev.fromLabels;
+    const sample = (this.lagSample++ & 63) === 0;
+    const t0 = sample ? performance.now() : 0;
+    for (const sub of this.subs) sub.offerFast(seq, ev.time, m, line);
+    if (sample) this.lagMs = Math.max(this.lagMs * 0.9, performance.now() - t0);
   }
 
   /** Wait until this process may serve (it is the writer), at most `ms`. */
@@ -595,6 +1092,7 @@ export class EventBus {
     for (const s of [...this.subs]) s.close();
     for (const w of this.waiters.splice(0)) w(false);
     this.listeners.clear();
+    this.rawListeners = 0;
     this.stopListeners.clear();
     await this.releasing;
     await this.journal.close(removeJournal);

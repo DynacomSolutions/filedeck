@@ -5,10 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { EventBus, type Subscriber } from "../src/events/bus.ts";
 import { formatCursor, parseCursor } from "../src/events/cursor.ts";
+import { DirWatchers } from "../src/events/dirwatch.ts";
 import { Filter, filterFromParams } from "../src/events/filter.ts";
 import { Journal, JournalGap, lineSeq } from "../src/events/journal.ts";
 import { LabelRules } from "../src/events/labels.ts";
+import { ownState } from "../src/events/own-state.ts";
 import { encodeEvent, type Matchable } from "../src/events/types.ts";
+import { MountIndex } from "../src/pressure/mount-index.ts";
 
 const dirs: string[] = [];
 const buses: EventBus[] = [];
@@ -970,7 +973,54 @@ test("replay filters agree with decoded entries, labels, moves, escapes and cont
       ...(p.startsWith("/a/") ? { labels: { repo: p.slice(3) } } : {}) };
     const line = encodeEvent(e).toString();
     assert.equal(filter.matchLine(line), filter.match(JSON.parse(line)), line);
+    assert.equal(filter.matchLineBuffer(Buffer.from(line)), filter.match(JSON.parse(line)), line);
   }
+});
+
+test("bus: fast encoder matches JSON.stringify for labeled, move, and non-ASCII events", async () => {
+  const b = bus({ labels: new LabelRules("/srv/{org}/{repo}") });
+  await b.whenServing();
+  const sub = await b.subscribe(new Filter(), undefined, "socket");
+  b.publish({ kind: "create", dir: false, path: "/srv/acme/app/index.ts" });
+  b.publish({ kind: "close_write", dir: false, path: "/srv/acme/app/雪.txt" });
+  b.publish({ kind: "move", dir: false, path: "/srv/beta/web/a.js", from: "/srv/acme/app/a.js" });
+  b.publish({ kind: "move", dir: false, path: "/srv/acme/app/b.js", from: "/srv/acme/app/a.js" });
+  b.publish({ kind: "delete", dir: true, path: '/srv/acme/app/"quoted"' });
+  const got = await take(sub, 5);
+  assert.equal(got[0]!.path, "/srv/acme/app/index.ts");
+  assert.deepEqual(got[0]!.labels, { org: "acme", repo: "app" });
+  assert.equal(got[1]!.path, "/srv/acme/app/雪.txt");
+  assert.deepEqual(got[1]!.labels, { org: "acme", repo: "app" });
+  assert.equal(got[2]!.from, "/srv/acme/app/a.js");
+  assert.deepEqual(got[2]!.labels, { org: "beta", repo: "web" });
+  assert.deepEqual(got[2]!.fromLabels, { org: "acme", repo: "app" });
+  assert.equal(got[3]!.fromLabels, undefined, "same-label move omits redundant fromLabels");
+  assert.equal(got[4]!.path, '/srv/acme/app/"quoted"');
+  assert.equal(got[4]!.dir, true);
+  sub.close();
+});
+
+test("bus: replay-to-live handoff waits for queue room instead of immediately lagging", async () => {
+  const b = bus({ maxQueueBytes: 2048, replayStallMs: 500 });
+  await b.whenServing();
+  for (let i = 1; i <= 15; i++) b.publish(ev("create", `/keep/r-${i}-${"x".repeat(40)}`));
+  const sub = await b.subscribe(new Filter({ prefix: ["/keep"] }), b.cursorOf(0), "socket");
+  assert.equal(sub.state, "replay");
+  // Queue additional live events while replay finishes so qBytes + liveBytes exceeds maxQueueBytes / 2.
+  for (let i = 16; i <= 25; i++) b.publish(ev("create", `/keep/l-${i}-${"y".repeat(40)}`));
+  const got: number[] = [];
+  while (got.length < 25) {
+    const batch = await sub.next();
+    assert.ok(batch);
+    for (const line of batch) {
+      const e = JSON.parse(line.toString("utf8")) as { kind: string; cursor: string };
+      assert.notEqual(e.kind, "lagged");
+      if (e.kind === "create") got.push(Number(e.cursor.split(":")[2]));
+    }
+  }
+  assert.deepEqual(got, Array.from({ length: 25 }, (_, i) => i + 1));
+  assert.equal(b.droppedLagged, 0);
+  sub.close();
 });
 
 test("journal seeks to recent gzip members without skipping or repeating a boundary", async () => {
@@ -1096,5 +1146,142 @@ test("bus: a draining replay reader continues across multiple stalls windows wit
   }
   assert.deepEqual(got, Array.from({ length: 120 }, (_, i) => i + 1));
   assert.equal(b.droppedLagged, 0);
+  sub.close();
+});
+
+test("ownState: hasCandidate chunk prefilter agrees with per-path matcher", () => {
+  const root = tmp();
+  const stateDir = path.join(root, "var/lib/filedeck");
+  const journalDir = path.join(stateDir, "changes-n1");
+  const tmpDir = path.join(root, "tmp");
+  fs.mkdirSync(journalDir, { recursive: true });
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const ignore = ownState({ node: "n1", root, journalDir, stateDir, tmpDir });
+  assert.ok(ignore.hasCandidate);
+  assert.equal(ignore.hasCandidate(Buffer.from("W f /srv/app/index.ts\nC f /home/user/a.txt\n")), false);
+  assert.equal(ignore.hasCandidate(Buffer.from("W f /srv/app/index.ts\nW f /var/lib/filedeck/sizes-n1.db-wal\n")), true);
+  assert.equal(ignore.hasCandidate(Buffer.from("W f /var/lib/filedeck/changes-n1/seg-000000000000001.jsonl.gz\n")), true);
+  assert.equal(ignore("/var/lib/filedeck/sizes-n1.db"), true);
+  assert.equal(ignore("/var/lib/filedeck/sizes-n1.db-wal"), true);
+  assert.equal(ignore("/var/lib/filedeck/sizes-n1.db-shm"), true);
+  assert.equal(ignore("/var/lib/filedeck/sizes-n1.db-journal"), true);
+  assert.equal(ignore("/var/lib/filedeck/other-n1.db"), false);
+  assert.equal(ignore("/var/lib/filedeck/changes-n1/seg-1.jsonl"), true);
+  assert.equal(ignore("/var/lib/filedeck/changes-n1-other/a"), false);
+});
+
+test("LabelRules: entryBuf matches entry across multi-depth templates and non-matching roots", () => {
+  const rules = new LabelRules("/jobs/{job},/home/Storage/Projects/repositories/.worktrees/{org}/{task}/{repo}");
+  const samples = [
+    "/",
+    "/var/log/syslog",
+    "/jobs",
+    "/jobs/build-42",
+    "/jobs/build-42/out/file1.o",
+    "/jobs/build-42/out/file2.o",
+    "/jobs//build-42/out/file3.o",
+    "/home/Storage/Projects/repositories/.worktrees/acme/t1/app/src/a.ts",
+    "/home/Storage/Projects/repositories/.worktrees/acme/t1/app/src/b.ts",
+    "/home/Storage/Projects/repositories/.worktrees/acme/t2",
+  ];
+  for (let pass = 0; pass < 3; pass++) {
+    for (const p of samples) {
+      const buf = Buffer.from(`prefix:${p}:suffix`);
+      const start = 7;
+      const end = start + Buffer.byteLength(p);
+      const fromStr = rules.entry(p);
+      const fromBuf = rules.entryBuf(buf, start, end);
+      assert.deepEqual(fromBuf?.labels, fromStr?.labels, `labels mismatch for ${p} pass ${pass}`);
+      assert.equal(fromBuf?.json, fromStr?.json, `json mismatch for ${p} pass ${pass}`);
+      if (fromBuf) {
+        assert.equal(fromBuf.tailBuf.toString("utf8"), `","labels":${fromBuf.json}}\n`);
+      }
+    }
+  }
+});
+
+test("MountIndex: findBuf matches find across nested mounts and updates after add", () => {
+  const idx = new MountIndex<string>();
+  idx.add("/", "root");
+  idx.add("/home", "home");
+  idx.add("/home/Storage", "storage");
+  idx.add("/var/lib/docker", "docker");
+  const cases = [
+    "/",
+    "/etc/hosts",
+    "/home",
+    "/home/user/a.txt",
+    "/home/Storage/file",
+    "/home/Storage2/file",
+    "/var/lib/docker/overlay2/x",
+    "/var/lib/docker-other/x",
+  ];
+  for (const p of cases) {
+    const b = Buffer.from(`xx${p}yy`);
+    assert.equal(idx.findBuf(b, 2, 2 + p.length), idx.find(p), `mismatch for ${p}`);
+  }
+  idx.add("/home/Storage/fast", "fast");
+  const fastBuf = Buffer.from("/home/Storage/fast/data.bin");
+  assert.equal(idx.findBuf(fastBuf, 0, fastBuf.length), "fast");
+});
+
+test("Journal: prepareStage/commitStage interleaves cleanly with write() and flushes intact segments", async () => {
+  const dir = tmp();
+  const j = new Journal({ dir, node: "n1", ringEvents: 16, flushMs: 5000 });
+  await j.open();
+  for (let i = 1; i <= 25; i++) {
+    const line = encodeEvent({ node: "n1", cursor: `n1:e:${i}`, time: 1000 + i, kind: "create", dir: false, path: `/p/${i}` });
+    if (i % 2 === 1) {
+      const off = j.prepareStage(line.length);
+      assert.ok(off >= 0);
+      line.copy(j.stageBuffer!, off);
+      j.commitStage(i, 1000 + i, line.length);
+    } else {
+      j.write(i, 1000 + i, line);
+    }
+  }
+  await j.flush();
+  const got = await readAll(j, 0, 25);
+  assert.deepEqual(got, Array.from({ length: 25 }, (_, i) => 1001 + i));
+  await j.close();
+});
+
+test("DirWatchers: attaches to bus only while at least one directory is watched", async () => {
+  const b = bus();
+  await b.whenServing();
+  b.ready = true;
+  const listeners = (b as unknown as { listeners: Set<unknown> }).listeners;
+  const dw = new DirWatchers(b, () => true);
+  assert.equal(listeners.size, 0);
+  const off1 = dw.watch("/a", () => {});
+  assert.ok(off1);
+  assert.equal(listeners.size, 1);
+  const off2 = dw.watch("/a", () => {});
+  assert.ok(off2);
+  assert.equal(listeners.size, 1);
+  off1();
+  assert.equal(listeners.size, 1);
+  off2();
+  assert.equal(listeners.size, 0);
+  dw.close();
+});
+
+test("Subscriber.nextChunk: coalesces contiguous and non-contiguous queued lines without losing order", async () => {
+  const b = bus();
+  await b.whenServing();
+  const sub = await b.subscribe(new Filter(), undefined, "socket");
+  for (let i = 1; i <= 10; i++) {
+    b.publishEntryBuf(0, false, Buffer.from(`/fast/${i}`), 0, `/fast/${i}`.length, 1000 + i);
+  }
+  // Mix with a move event (separate buffer) so nextChunk exercises non-contiguous coalescing too.
+  b.publish({ kind: "move", dir: false, path: "/fast/to", from: "/fast/from" });
+  const chunk = await sub.nextChunk();
+  assert.ok(chunk);
+  const lines = chunk.toString("utf8").trimEnd().split("\n").map((l) => JSON.parse(l) as { kind: string; path: string });
+  assert.equal(lines.length, 11);
+  assert.equal(lines[0]!.path, "/fast/1");
+  assert.equal(lines[9]!.path, "/fast/10");
+  assert.equal(lines[10]!.kind, "move");
+  assert.equal(lines[10]!.path, "/fast/to");
   sub.close();
 });

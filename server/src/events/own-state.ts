@@ -22,7 +22,12 @@ export interface OwnStateOptions {
 
 const MAX_CACHE = 4096;
 
-export function ownState(o: OwnStateOptions): (virtual: string) => boolean {
+export type OwnStateCheck = ((virtual: string) => boolean) & {
+  /** Fast chunk-level prefilter (for unescaped ASCII/UTF-8 chunks): false means no path in the chunk can match. */
+  hasCandidate?: (chunk: Buffer) => boolean;
+};
+
+export function ownState(o: OwnStateOptions): OwnStateCheck {
   const ids = new Map<string, string | null>();
   const identity = (p: string): string | null => {
     const hit = ids.get(p);
@@ -49,23 +54,44 @@ export function ownState(o: OwnStateOptions): (virtual: string) => boolean {
     verdicts.set(key, v);
     return v;
   };
-  const journalName = o.journalDir ? path.basename(o.journalDir) : null;
-  const storeFile = new RegExp(`^(?:index|sizes|jobs)-${o.node.replace(/[^A-Za-z0-9_-]/g, "\\$&")}\\.db`);
-  const spillFile = new RegExp(`^filedeck-(?:index|sizes|jobs)-${process.pid}-`);
-  return (virtual) => {
+  const journalPart = o.journalDir ? "/" + path.basename(o.journalDir) : null;
+  const storeP1 = `index-${o.node}.db`;
+  const storeP2 = `sizes-${o.node}.db`;
+  const storeP3 = `jobs-${o.node}.db`;
+  const spillP1 = `filedeck-index-${process.pid}-`;
+  const spillP2 = `filedeck-sizes-${process.pid}-`;
+  const spillP3 = `filedeck-jobs-${process.pid}-`;
+  const needles: Buffer[] = [];
+  if (journalPart) needles.push(Buffer.from(journalPart, "utf8"));
+  if (o.stateDir) {
+    needles.push(Buffer.from("/" + storeP1, "utf8"), Buffer.from("/" + storeP2, "utf8"), Buffer.from("/" + storeP3, "utf8"));
+  }
+  needles.push(Buffer.from("/" + spillP1, "utf8"), Buffer.from("/" + spillP2, "utf8"), Buffer.from("/" + spillP3, "utf8"));
+  const check: OwnStateCheck = (virtual) => {
     // Build a prefix only for a matching name. Joining every prefix twice made
     // even unrelated changes cost quadratic time in the depth of the directory.
-    if (journalName && o.journalDir) {
-      const part = "/" + journalName;
-      for (let at = virtual.indexOf(part); at >= 0; at = virtual.indexOf(part, at + part.length)) {
-        const end = at + part.length;
-        if ((end === virtual.length || virtual[end] === "/") && same(virtual.slice(0, end), o.journalDir)) return true;
+    if (journalPart && o.journalDir && virtual.indexOf(journalPart) >= 0) {
+      for (let at = virtual.indexOf(journalPart); at >= 0; at = virtual.indexOf(journalPart, at + journalPart.length)) {
+        const end = at + journalPart.length;
+        if ((end === virtual.length || virtual.charCodeAt(end) === 47) && same(virtual.slice(0, end), o.journalDir)) return true;
       }
     }
     const slash = virtual.lastIndexOf("/");
-    const name = virtual.slice(slash + 1);
-    if (o.stateDir && storeFile.test(name) && same(virtual.slice(0, slash), o.stateDir)) return true;
-    if (spillFile.test(name) && same(virtual.slice(0, slash), o.tmpDir)) return true;
+    const c = virtual.charCodeAt(slash + 1);
+    if (o.stateDir && (c === 105 || c === 115 || c === 106)) {
+      const start = slash + 1;
+      if ((virtual.startsWith(storeP1, start) || virtual.startsWith(storeP2, start) || virtual.startsWith(storeP3, start)) && same(virtual.slice(0, slash), o.stateDir)) return true;
+    } else if (c === 102) {
+      const start = slash + 1;
+      if ((virtual.startsWith(spillP1, start) || virtual.startsWith(spillP2, start) || virtual.startsWith(spillP3, start)) && same(virtual.slice(0, slash), o.tmpDir)) return true;
+    }
     return false;
   };
+  check.hasCandidate = (chunk: Buffer): boolean => {
+    for (let i = 0; i < needles.length; i++) {
+      if (chunk.indexOf(needles[i]!) >= 0) return true;
+    }
+    return false;
+  };
+  return check;
 }

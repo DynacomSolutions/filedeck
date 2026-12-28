@@ -61,7 +61,7 @@ export async function startEventSocket(bus: EventBus, o: SocketOptions): Promise
   await removeStaleSockets(o.path, o.log);
   const own = `${o.path}.${randomBytes(3).toString("hex")}`;
   const clients = new Set<net.Socket>();
-  const server = net.createServer({ allowHalfOpen: true }, (sock) => {
+  const server = net.createServer({ allowHalfOpen: true, highWaterMark: 128 * 1024 }, (sock) => {
     if (clients.size >= (o.maxClients ?? 256)) {
       sock.end(JSON.stringify({ kind: "error", error: "too many clients" }) + "\n");
       return;
@@ -181,12 +181,12 @@ async function serve(bus: EventBus, sock: net.Socket): Promise<void> {
   });
   try {
     for (;;) {
-      const batch = await sub.next();
-      if (!batch) break;
+      const chunk = await sub.nextChunk();
+      if (!chunk) break;
       if (sock.destroyed) break;
-      // The subscriber has already bounded this batch by bytes. Issue a
-      // single write and honour backpressure before taking the next batch.
-      if (!sock.write(batch.length === 1 ? batch[0]! : Buffer.concat(batch))) await waitForDrain(sock);
+      // The subscriber has already coalesced and bounded this batch by bytes.
+      // Issue a single write and honour backpressure before taking the next batch.
+      if (!sock.write(chunk)) await waitForDrain(sock);
     }
   } finally {
     sub.close();

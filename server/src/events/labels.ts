@@ -11,6 +11,7 @@
 interface Template {
   /** per segment: text, or null for a `{name}` */
   text: (string | null)[];
+  textBuf: (Buffer | null)[];
   names: (string | null)[];
   literals: number;
 }
@@ -18,12 +19,59 @@ interface Template {
 const NAME = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
 const MAX_TEMPLATES = 64;
 const MAX_SEGMENTS = 16;
+const BUF_CACHE_SIZE = 512;
+const BUF_CACHE_MASK = BUF_CACHE_SIZE - 1;
+
+export interface LabelEntry {
+  readonly labels: Record<string, string>;
+  readonly json: string;
+  readonly jsonBuf: Buffer;
+  /** Pre-encoded `","labels":<json>}\n` suffix for the direct-to-stage event encoder. */
+  readonly tailBuf: Buffer;
+  readonly ascii: boolean;
+}
+
+interface LabelBufSlot {
+  key: Buffer;
+  entry: LabelEntry | undefined;
+}
+
+const jsonByLabels = new WeakMap<Record<string, string>, { json: string; ascii: boolean }>();
+
+export function cachedLabelsJson(labels: Record<string, string>): { json: string; ascii: boolean } | undefined {
+  return jsonByLabels.get(labels);
+}
+
+function isAsciiString(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
+function segEqualsBuf(buf: Buffer, segStart: number, segLen: number, lit: Buffer): boolean {
+  if (lit.length !== segLen) return false;
+  if (segLen > 0 && buf[segStart + segLen - 1] !== lit[segLen - 1]) return false;
+  for (let i = 0; i < segLen - 1; i++) {
+    if (buf[segStart + i] !== lit[i]) return false;
+  }
+  return true;
+}
+
+function hashSlice(buf: Buffer, start: number, end: number): number {
+  let h = 2166136261;
+  for (let i = start; i < end; i++) {
+    h = Math.imul(h ^ buf[i]!, 16777619);
+  }
+  return h;
+}
 
 export class LabelRules {
   private templates: Template[] = [];
-  private cache = new Map<string, Record<string, string> | null>();
-  private depth = 0;
-  private roots: Set<string> | null = new Set();
+  private cache = new Map<string, LabelEntry | null>();
+  private bufCache: (LabelBufSlot | undefined)[] = new Array(BUF_CACHE_SIZE);
+  private allLo = 0;
+  private allHi = 0;
 
   /** `spec`: templates separated by a line feed, a semicolon or a comma. Throws on a bad template (so a typo in a setting is seen at start-up). */
   constructor(spec: string | string[] = []) {
@@ -33,7 +81,7 @@ export class LabelRules {
       if (!raw.startsWith("/")) throw new Error(`label template must start with "/": ${raw}`);
       const segs = raw.split("/").filter(Boolean);
       if (!segs.length || segs.length > MAX_SEGMENTS) throw new Error(`label template has 1 to ${MAX_SEGMENTS} segments: ${raw}`);
-      const t: Template = { text: [], names: [], literals: 0 };
+      const t: Template = { text: [], textBuf: [], names: [], literals: 0 };
       const seen = new Set<string>();
       for (const s of segs) {
         const m = /^\{([^{}]*)\}$/.exec(s);
@@ -41,18 +89,20 @@ export class LabelRules {
           if (!NAME.test(m[1]!) || seen.has(m[1]!)) throw new Error(`bad or repeated label name in template: ${raw}`);
           seen.add(m[1]!);
           t.text.push(null);
+          t.textBuf.push(null);
           t.names.push(m[1]!);
         } else {
           if (s.includes("{") || s.includes("}")) throw new Error(`a label name takes a whole segment: ${raw}`);
           t.text.push(s);
+          t.textBuf.push(Buffer.from(s, "utf8"));
           t.names.push(null);
           t.literals++;
         }
       }
-      if (t.text[0] === null) this.roots = null;
-      else this.roots?.add(t.text[0]!);
+      const idx = this.templates.length;
+      if (idx < 32) this.allLo |= 1 << idx;
+      else this.allHi |= 1 << (idx - 32);
       this.templates.push(t);
-      this.depth = Math.max(this.depth, segs.length);
     }
   }
 
@@ -62,26 +112,127 @@ export class LabelRules {
 
   /** The labels of a virtual path, or undefined. The same object comes back for paths that share their first segments (do not change it). */
   labels(p: string): Record<string, string> | undefined {
-    if (!this.templates.length) return undefined;
-    // the first `depth` segments of the path decide, so they are the cache key
-    let end = p.indexOf("/", 1);
-    if (this.roots && !this.roots.has(end < 0 ? p.slice(1) : p.slice(1, end))) return undefined;
-    if (end >= 0) end++;
-    for (let n = 1; n < this.depth && end > 0; n++) {
-      end = p.indexOf("/", end);
-      if (end < 0) break;
-      end++;
-    }
-    const head = end > 0 ? p.slice(0, end - 1) : p; // (without a trailing "/")
-    const hit = this.cache.get(head);
-    if (hit !== undefined) return hit ?? undefined;
-    const r = this.compute(head);
-    if (this.cache.size >= 20_000) this.cache.delete(this.cache.keys().next().value as string);
-    this.cache.set(head, r);
-    return r ?? undefined;
+    return this.entry(p)?.labels;
   }
 
-  private compute(head: string): Record<string, string> | null {
+  /** Like `labels(p)`, also returning the pre-encoded JSON object string for the hot event encoder. */
+  entry(p: string): LabelEntry | undefined {
+    const n = this.templates.length;
+    if (!n) return undefined;
+    let lo = this.allLo;
+    let hi = this.allHi;
+    let pos = 1;
+    let segIdx = 0;
+    let maxNeeded = 0;
+    let minLen = 99;
+    let keyEnd = p.length;
+    const plen = p.length;
+    while (pos < plen) {
+      const slash = p.indexOf("/", pos);
+      const segEnd = slash < 0 ? plen : slash;
+      if (segEnd === pos) {
+        // Empty segment (`//`): skip just like `split("/").filter(Boolean)`.
+        pos = segEnd + 1;
+        continue;
+      }
+      const seg = p.slice(pos, segEnd);
+      maxNeeded = 0;
+      minLen = 99;
+      for (let t = 0; t < n; t++) {
+        const bit = t < 32 ? (lo & (1 << t)) : (hi & (1 << (t - 32)));
+        if (!bit) continue;
+        const tmpl = this.templates[t]!;
+        const tlen = tmpl.text.length;
+        if (segIdx < tlen) {
+          const lit = tmpl.text[segIdx];
+          if (lit !== null && lit !== seg) {
+            if (t < 32) lo &= ~(1 << t);
+            else hi &= ~(1 << (t - 32));
+            continue;
+          }
+        }
+        if (tlen > maxNeeded) maxNeeded = tlen;
+        if (tlen < minLen) minLen = tlen;
+      }
+      if ((lo | hi) === 0) return undefined;
+      segIdx++;
+      keyEnd = segEnd;
+      if (segIdx >= maxNeeded) break;
+      if (slash < 0) break;
+      pos = slash + 1;
+    }
+    if (segIdx < minLen) return undefined;
+    const head = keyEnd === plen ? p : p.slice(0, keyEnd);
+    let hit = this.cache.get(head);
+    if (hit === undefined) {
+      hit = this.compute(head);
+      if (this.cache.size >= 20_000) this.cache.delete(this.cache.keys().next().value as string);
+      this.cache.set(head, hit);
+    }
+    return hit ?? undefined;
+  }
+
+  /** Zero-allocation buffer variant of `entry(p)` for raw UTF-8/ASCII event paths starting with `/`. */
+  entryBuf(buf: Buffer, start: number, end: number): LabelEntry | undefined {
+    const n = this.templates.length;
+    if (!n) return undefined;
+    let lo = this.allLo;
+    let hi = this.allHi;
+    let pos = start + 1;
+    let segIdx = 0;
+    let maxNeeded = 0;
+    let minLen = 99;
+    let keyEnd = end;
+    while (pos < end) {
+      let segEnd = pos;
+      while (segEnd < end && buf[segEnd] !== 0x2f) segEnd++;
+      const segLen = segEnd - pos;
+      if (segLen === 0) {
+        // Double slash (`//`): delegate to string path so cache key normalization stays exact.
+        return this.entry(buf.toString("utf8", start, end));
+      }
+      maxNeeded = 0;
+      minLen = 99;
+      for (let t = 0; t < n; t++) {
+        const bit = t < 32 ? (lo & (1 << t)) : (hi & (1 << (t - 32)));
+        if (!bit) continue;
+        const tmpl = this.templates[t]!;
+        const tlen = tmpl.textBuf.length;
+        if (segIdx < tlen) {
+          const lit = tmpl.textBuf[segIdx]!;
+          if (lit !== null && !segEqualsBuf(buf, pos, segLen, lit)) {
+            if (t < 32) lo &= ~(1 << t);
+            else hi &= ~(1 << (t - 32));
+            continue;
+          }
+        }
+        if (tlen > maxNeeded) maxNeeded = tlen;
+        if (tlen < minLen) minLen = tlen;
+      }
+      if ((lo | hi) === 0) return undefined;
+      segIdx++;
+      keyEnd = segEnd;
+      if (segIdx >= maxNeeded) break;
+      pos = segEnd + 1;
+    }
+    if (segIdx < minLen) return undefined;
+    const keyLen = keyEnd - start;
+    const slotIdx = hashSlice(buf, start, keyEnd) & BUF_CACHE_MASK;
+    const slot = this.bufCache[slotIdx];
+    if (slot && segEqualsBuf(buf, start, keyLen, slot.key)) return slot.entry;
+    const head = buf.toString("utf8", start, keyEnd);
+    let hit = this.cache.get(head);
+    if (hit === undefined) {
+      hit = this.compute(head);
+      if (this.cache.size >= 20_000) this.cache.delete(this.cache.keys().next().value as string);
+      this.cache.set(head, hit);
+    }
+    const res = hit ?? undefined;
+    this.bufCache[slotIdx] = { key: Buffer.from(buf.subarray(start, keyEnd)), entry: res };
+    return res;
+  }
+
+  private compute(head: string): LabelEntry | null {
     const segs = head.split("/").filter(Boolean);
     let best: Template | null = null;
     for (const t of this.templates) {
@@ -93,6 +244,11 @@ export class LabelRules {
     if (!best) return null;
     const out: Record<string, string> = {};
     for (let i = 0; i < best.names.length; i++) if (best.names[i]) out[best.names[i]!] = segs[i]!;
-    return out;
+    const json = JSON.stringify(out);
+    const ascii = isAsciiString(json);
+    jsonByLabels.set(out, { json, ascii });
+    const jsonBuf = Buffer.from(json, "utf8");
+    const tailBuf = Buffer.from(`","labels":${json}}\n`, "utf8");
+    return { labels: out, json, jsonBuf, tailBuf, ascii };
   }
 }
