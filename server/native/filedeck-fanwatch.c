@@ -100,6 +100,7 @@
 #define PEND_POLL_MS 250
 #define STATS_MS 5000
 #define COALESCE_MS 100
+#define MOUNTS_COALESCE_MS 500
 
 /* A mount that is given on the command line or added live: where it is (target, as this process sees it) and which folder of the filesystem it shows (root). */
 struct mnt {
@@ -118,6 +119,7 @@ struct fsrec {
 	int nm;
 	int indexed;
 	int marked;
+	unsigned cache_gen;
 	size_t max_rlen;
 	int *buckets;
 	uint64_t bmask;
@@ -508,7 +510,8 @@ static int fs_add(struct fsrec *f, int fd, const char *arg, int id) {
 struct cent {
 	uint64_t h;
 	unsigned tick;
-	unsigned gen; /* valid only while equal to cache_gen: dropping the cache is one increment */
+	unsigned gen; /* valid only while equal to cache_gen (global overflow reset) */
+	unsigned fs_gen; /* valid only while equal to fss[fi].cache_gen (per-filesystem reset) */
 	unsigned short klen;
 	unsigned short plen;
 	unsigned char key[KEYMAX];
@@ -517,7 +520,24 @@ struct cent {
 static struct cent *cache;
 static size_t cache_sets;
 static size_t cache_mask;
-static unsigned cache_gen = 1, cache_tick;
+static unsigned cache_gen = 1, next_fs_gen = 1, cache_tick;
+
+static void cache_clear(void);
+
+static unsigned alloc_fs_gen(void) {
+	if (++next_fs_gen == 0) {
+		cache_clear();
+		next_fs_gen = 1;
+		for (int i = 0; i < nfs; i++) fss[i].cache_gen = next_fs_gen++;
+	}
+	return next_fs_gen;
+}
+
+static inline unsigned fs_cache_gen(int fi) {
+	if (fi < 0 || fi >= nfs) return cache_gen;
+	if (!fss[fi].cache_gen) fss[fi].cache_gen = alloc_fs_gen();
+	return fss[fi].cache_gen;
+}
 
 static uint64_t hash64(const void *p, size_t n, uint64_t h) {
 	const unsigned char *s = p;
@@ -550,11 +570,11 @@ static inline struct cent *cache_set(uint64_t h) {
  * asked and none shows it. Without it each later event in that folder would ask every mount again (a tree removed with 40 binds: about
  * 120 system calls per event). It is dropped when a folder on that filesystem is renamed, or when events overflow / mounts change.
  */
-static const char *cache_lookup_h(const unsigned char *key, size_t klen, uint64_t h, size_t *out_plen) {
+static const char *cache_lookup_h(unsigned fgen, const unsigned char *key, size_t klen, uint64_t h, size_t *out_plen) {
 	if (!cache_sets) return NULL;
 	struct cent *s = cache_set(h);
 	for (int i = 0; i < WAYS; i++)
-		if (s[i].gen == cache_gen && s[i].h == h && s[i].klen == klen && !memcmp(s[i].key, key, klen)) {
+		if (s[i].gen == cache_gen && s[i].fs_gen == fgen && s[i].h == h && s[i].klen == klen && !memcmp(s[i].key, key, klen)) {
 			s[i].tick = ++cache_tick;
 			if (out_plen) *out_plen = s[i].plen;
 			return s[i].path ? s[i].path : "";
@@ -562,24 +582,24 @@ static const char *cache_lookup_h(const unsigned char *key, size_t klen, uint64_
 	return NULL;
 }
 
-static const char *cache_lookup(const unsigned char *key, size_t klen) {
+static const char *cache_lookup(unsigned fgen, const unsigned char *key, size_t klen) {
 	if (!cache_sets) return NULL;
-	return cache_lookup_h(key, klen, hash64(key, klen, 14695981039346656037ULL), NULL);
+	return cache_lookup_h(fgen, key, klen, hash64(key, klen, 14695981039346656037ULL), NULL);
 }
 
 /* the path of a known folder, NULL when it is not in the cache or is cached as "no mount shows it" */
-static const char *cache_get(const unsigned char *key, size_t klen) {
-	const char *p = cache_lookup(key, klen);
+static const char *cache_get(int fi, const unsigned char *key, size_t klen) {
+	const char *p = cache_lookup(fs_cache_gen(fi), key, klen);
 	return p && *p ? p : NULL;
 }
 
-static void cache_put_h(const unsigned char *key, size_t klen, uint64_t h, const char *path, size_t plen) {
+static void cache_put_h(unsigned fgen, const unsigned char *key, size_t klen, uint64_t h, const char *path, size_t plen) {
 	if (!cache_sets) return;
 	struct cent *s = cache_set(h), *v = NULL;
 	for (int i = 0; i < WAYS && !v; i++)
-		if (s[i].gen == cache_gen && s[i].h == h && s[i].klen == klen && !memcmp(s[i].key, key, klen)) v = &s[i];
+		if (s[i].gen == cache_gen && s[i].fs_gen == fgen && s[i].h == h && s[i].klen == klen && !memcmp(s[i].key, key, klen)) v = &s[i];
 	for (int i = 0; i < WAYS && !v; i++)
-		if (s[i].gen != cache_gen) v = &s[i]; /* an empty or dropped way */
+		if (s[i].gen != cache_gen) v = &s[i]; /* an empty or globally dropped way */
 	if (!v) {
 		v = &s[0];
 		for (int i = 1; i < WAYS; i++)
@@ -600,20 +620,34 @@ static void cache_put_h(const unsigned char *key, size_t klen, uint64_t h, const
 	v->plen = (unsigned short)plen;
 	memcpy(v->key, key, klen);
 	v->gen = cache_gen;
+	v->fs_gen = fgen;
 	v->tick = ++cache_tick;
 }
 
 static void __attribute__((unused)) cache_put(const unsigned char *key, size_t klen, const char *path) {
 	if (!cache_sets) return;
-	cache_put_h(key, klen, hash64(key, klen, 14695981039346656037ULL), path, strlen(path));
+	int fsid_k[2];
+	int fi = -1;
+	if (klen >= sizeof fsid_k) {
+		memcpy(fsid_k, key, sizeof fsid_k);
+		fi = find_fs(fsid_k);
+	}
+	cache_put_h(fs_cache_gen(fi), key, klen, hash64(key, klen, 14695981039346656037ULL), path, strlen(path));
 }
 
-/* Drop all cached paths (on overflow or mount table updates; memory is freed lazily on reuse). */
+/* Drop all cached paths across every filesystem (on kernel queue overflow; memory is freed lazily on reuse). */
 static void cache_clear(void) {
 	if (++cache_gen == 0) {
 		cache_gen = 1;
 		for (size_t i = 0; i < cache_sets * WAYS; i++) cache[i].gen = 0;
 	}
+}
+
+/* Drop cached paths for one filesystem only (O(1) generation bump; other filesystems stay warm). */
+static void cache_clear_fs(const int *fsid) {
+	int fi = find_fs(fsid);
+	if (fi < 0) { cache_clear(); return; }
+	fss[fi].cache_gen = alloc_fs_gen();
 }
 
 #define SHOWN 0 /* resolve_open: the place was found */
@@ -661,8 +695,9 @@ static int resolve_open(const struct mnt *m, struct file_handle *fh, char *dst, 
 }
 
 static int resolve_h(int fi, const unsigned char *key, size_t klen, uint64_t h, struct file_handle *fh, char *dst, size_t cap, size_t *out_len) {
+	unsigned fgen = fs_cache_gen(fi);
 	size_t plen = 0;
-	const char *hit = cache_lookup_h(key, klen, h, &plen);
+	const char *hit = cache_lookup_h(fgen, key, klen, h, &plen);
 	if (hit) {
 		n_hits++;
 		if (!plen || plen >= cap) return -1; /* "" is "no mount shows it" */
@@ -680,11 +715,11 @@ static int resolve_h(int fi, const unsigned char *key, size_t klen, uint64_t h, 
 	}
 	if (shown) {
 		size_t n = strlen(dst);
-		cache_put_h(key, klen, h, dst, n);
+		cache_put_h(fgen, key, klen, h, dst, n);
 		if (out_len) *out_len = n;
 		return 0;
 	}
-	if (gone || !again) cache_put_h(key, klen, h, "", 0); /* final: gone, or every mount said "not here" */
+	if (gone || !again) cache_put_h(fgen, key, klen, h, "", 0); /* final: gone, or every mount said "not here" */
 	return -1;
 }
 
@@ -866,14 +901,21 @@ static void handle_at(const struct fanotify_event_metadata *ev, long long batch_
 	 * already handled by FAN_RENAME (or MOVED_*); only a kernel that reports neither relies on this one.
 	 */
 	if (ev->mask & SELF_MASK) {
-		if (isdir && (ev->mask & FAN_MOVE_SELF) && !caps_rename) cache_clear();
+		if (isdir && (ev->mask & FAN_MOVE_SELF) && !caps_rename) {
+			if (fid.have) cache_clear_fs(fid.fsid);
+			else cache_clear();
+		}
 		if (!(ev->mask & ENTRY_MASK)) return;
 	}
 
 	if (ev->mask & FAN_RENAME) {
 		int ok_new = rec_path(&newr, path, sizeof path) == 0;
 		int ok_old = rec_path(&oldr, old, sizeof old) == 0;
-		if (isdir) cache_clear();
+		if (isdir) {
+			if (oldr.have) cache_clear_fs(oldr.fsid);
+			if (newr.have && (!oldr.have || memcmp(oldr.fsid, newr.fsid, sizeof oldr.fsid) != 0)) cache_clear_fs(newr.fsid);
+			if (!oldr.have && !newr.have) cache_clear();
+		}
 		if (ok_new && ok_old) {
 			thr_emit(rec_key(&oldr));
 			emit_move(isdir, newr.fsid, path, oldr.fsid, old);
@@ -884,7 +926,10 @@ static void handle_at(const struct fanotify_event_metadata *ev, long long batch_
 	}
 	if (ev->mask & (FAN_MOVED_FROM | FAN_MOVED_TO)) { /* kernels without FAN_RENAME */
 		int ok = rec_path(&dfid, path, sizeof path) == 0;
-		if (isdir) cache_clear();
+		if (isdir) {
+			if (dfid.have) cache_clear_fs(dfid.fsid);
+			else cache_clear();
+		}
 		if (!ok) { n_unresolved++; return; }
 		emit_vis((ev->mask & FAN_MOVED_FROM) ? 'D' : 'C', isdir, dfid.fsid, path);
 		return;
@@ -928,7 +973,7 @@ static void handle_at(const struct fanotify_event_metadata *ev, long long batch_
 		const char *seen = NULL;
 		if ((ev->mask & FAN_DELETE) && isdir && fid.have) {
 			unsigned char fkey[KEYMAX];
-			seen = cache_get(fkey, key_make(fkey, fid.fsid, fid.fh));
+			seen = cache_get(find_fs(fid.fsid), fkey, key_make(fkey, fid.fsid, fid.fh));
 		}
 		if (!seen) { n_unresolved++; return; }
 		emit_vis('D', 1, fid.fsid, seen);
@@ -953,7 +998,7 @@ static void handle_at(const struct fanotify_event_metadata *ev, long long batch_
 		if (isdir && fid.have && cache_sets) {
 			unsigned char fkey[KEYMAX];
 			size_t fklen = key_make(fkey, fid.fsid, fid.fh);
-			cache_put_h(fkey, fklen, hash64(fkey, fklen, 14695981039346656037ULL), path, plen);
+			cache_put_h(fs_cache_gen(fi), fkey, fklen, hash64(fkey, fklen, 14695981039346656037ULL), path, plen);
 		}
 	}
 	if (ev->mask & FAN_ATTRIB) emit_vis_fs('A', isdir, fi, path, plen);
@@ -1078,6 +1123,7 @@ static void mount_add_live(int fan, unsigned long long *mask, const char *path) 
 		fi = nfs++;
 		memset(&fss[fi], 0, sizeof fss[fi]);
 		memcpy(fss[fi].fsid, fsid, sizeof fsid);
+		fss[fi].cache_gen = alloc_fs_gen();
 		is_new = 1;
 	}
 	int added = fs_add(&fss[fi], mfd, path, mid);
@@ -1118,14 +1164,14 @@ static void mount_add_live(int fan, unsigned long long *mask, const char *path) 
 		}
 		f->marked = 1;
 	}
-	cache_clear();
+	if (!is_new) f->cache_gen = alloc_fs_gen();
 	mi_free();
 }
 
 static void mount_remove_live(int fan, unsigned long long mask, const char *path) {
-	int removed = 0;
 	for (int i = 0; i < nfs; ) {
 		struct fsrec *f = &fss[i];
+		int fs_removed = 0;
 		for (int j = 0; j < f->nm; ) {
 			if (f->m[j].arg && strcmp(f->m[j].arg, path) == 0) {
 				if (f->nm == 1 && f->marked) (void)unmark_pinned(fan, &f->m[j], mask);
@@ -1133,7 +1179,7 @@ static void mount_remove_live(int fan, unsigned long long mask, const char *path
 				for (int k = j + 1; k < f->nm; k++) f->m[k - 1] = f->m[k];
 				f->nm--;
 				f->indexed = 0;
-				removed = 1;
+				fs_removed = 1;
 			} else {
 				j++;
 			}
@@ -1145,10 +1191,10 @@ static void mount_remove_live(int fan, unsigned long long mask, const char *path
 			memset(&fss[nfs - 1], 0, sizeof fss[nfs - 1]);
 			nfs--;
 		} else {
+			if (fs_removed) f->cache_gen = alloc_fs_gen();
 			i++;
 		}
 	}
-	if (removed) cache_clear();
 }
 
 static int fan_init(unsigned flags, unsigned *used) {
@@ -1202,6 +1248,7 @@ int main(int argc, char **argv) {
 			fi = nfs++;
 			memset(&fss[fi], 0, sizeof fss[fi]);
 			memcpy(fss[fi].fsid, fsid, sizeof fsid);
+			fss[fi].cache_gen = alloc_fs_gen();
 		}
 		int added = fi < 0 ? -1 : fs_add(&fss[fi], mfd, argv[i], mid);
 		if (added < 0) emit('c', 0, argv[i], NULL);
@@ -1279,14 +1326,24 @@ int main(int argc, char **argv) {
 	long long rate_win_start = 0;
 	unsigned long long rate_win_events = 0;
 	unsigned long long rate_prev_events = 0;
+	int mounts_dirty = 0;
+	long long mounts_due = 0;
 	int pace_cap = caps_unlimited ? COALESCE_MS : 5;
 	for (;;) {
 		/* nothing pending and no counters to report: sleep until a descriptor has news */
 		int wait = -1;
+		int sp = stats_pending();
+		long long loop_now = (mounts_dirty || sp) ? now_ms() : 0;
 		if (npend) wait = PEND_POLL_MS;
-		else if (stats_pending()) {
-			long long left = last_stats + STATS_MS - now_ms();
-			wait = left > 0 ? (int)left : 0;
+		if (mounts_dirty) {
+			long long left = mounts_due - loop_now;
+			int mwait = left > 0 ? (int)left : 0;
+			if (wait < 0 || mwait < wait) wait = mwait;
+		}
+		if (sp) {
+			long long left = last_stats + STATS_MS - loop_now;
+			int swait = left > 0 ? (int)left : 0;
+			if (wait < 0 || swait < wait) wait = swait;
 		}
 		int r = poll(pfd, 3, wait);
 		if (r < 0) {
@@ -1294,8 +1351,8 @@ int main(int argc, char **argv) {
 			return fail(1, "poll failed", strerror(errno));
 		}
 		if (pfd[2].fd >= 0 && (pfd[2].revents & (POLLPRI | POLLERR))) {
-			out("#mounts\n", 8);
-			out_flush();
+			if (!mounts_dirty) mounts_due = now_ms() + MOUNTS_COALESCE_MS;
+			mounts_dirty = 1;
 		}
 		int want_sync = 0;
 		if (pfd[1].fd >= 0 && (pfd[1].revents & (POLLIN | POLLHUP | POLLERR))) {
@@ -1352,6 +1409,11 @@ int main(int argc, char **argv) {
 		}
 		unsigned long long batch_events = n_events - batch_start;
 		thr_flush(now, 0);
+		if (mounts_dirty && (now >= mounts_due || want_sync)) {
+			mounts_dirty = 0;
+			mounts_due = 0;
+			out("#mounts\n", 8);
+		}
 		if (now - last_stats >= STATS_MS) { last_stats = now; stats_emit(); }
 		if (want_sync) {
 			thr_flush(now, 1); /* held reports go out before the answer: the caller counts them as seen */
@@ -1360,10 +1422,9 @@ int main(int argc, char **argv) {
 		}
 		out_flush();
 		/* When events flow continuously, pause fanotify reads briefly while still
-		 * watching stdin and mountinfo with 0 ms wakeup latency. This lets the
-		 * kernel merge repeated modifies/writes in-queue and cuts read/write
-		 * syscalls and Node epoll wakeups by ~50-100x. Idle single edits flush
-		 * immediately with 0 ms added latency. */
+		 * watching stdin and mountinfo with 0 ms wakeup latency for commands.
+		 * Mount-table POLLPRI bursts are coalesced so container mount churn does
+		 * not defeat pacing or flood the parent with #mounts lines. */
 		if (batch_events > 0) {
 			if (rate_win_start == 0 || now - rate_win_start >= 100) {
 				rate_prev_events = (rate_win_start != 0 && now - rate_win_start < 200) ? rate_win_events : 0;
@@ -1378,11 +1439,26 @@ int main(int argc, char **argv) {
 			if (sustained && pace_cap > 0) {
 				int pace = pace_cap;
 				if (npend && thr_next > now && thr_next - now < pace) pace = (int)(thr_next - now);
-				if (pace > 0 && poll(&pfd[1], 2, pace) > 0) {
-					if (pfd[2].fd >= 0 && (pfd[2].revents & (POLLPRI | POLLERR))) {
-						out("#mounts\n", 8);
-						out_flush();
+				if (mounts_dirty && mounts_due > now && mounts_due - now < pace) pace = (int)(mounts_due - now);
+				long long pace_end = now + pace;
+				while (pace > 0) {
+					int pr = poll(&pfd[1], 2, pace);
+					if (pr <= 0) {
+						if (pr < 0 && errno == EINTR) {
+							long long cur = now_ms();
+							pace = cur < pace_end ? (int)(pace_end - cur) : 0;
+							continue;
+						}
+						break;
 					}
+					if (pfd[2].fd >= 0 && (pfd[2].revents & (POLLPRI | POLLERR))) {
+						if (!mounts_dirty) mounts_due = now_ms() + MOUNTS_COALESCE_MS;
+						mounts_dirty = 1;
+					}
+					if (pfd[1].fd >= 0 && pfd[1].revents) break;
+					long long cur = now_ms();
+					if (mounts_dirty && cur >= mounts_due) break;
+					pace = cur < pace_end ? (int)(pace_end - cur) : 0;
 				}
 			}
 		}

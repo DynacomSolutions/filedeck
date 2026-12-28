@@ -66,7 +66,7 @@ const HIDDEN_PREFIXES = [
 ];
 
 export function unescapeMount(s: string): string {
-  return s.replace(/\\([0-7]{3})/g, (_, o: string) => String.fromCharCode(parseInt(o, 8)));
+  return s.includes("\\") ? s.replace(/\\([0-7]{3})/g, (_, o: string) => String.fromCharCode(parseInt(o, 8))) : s;
 }
 
 /** Mount points under these never hold user files, even when trash discovery looks at every real filesystem. */
@@ -157,11 +157,27 @@ function parseMountTable(text: string): RawMount[] {
   // Mounts stacked on one mount point: the table lists them in the order they were made, and the last one covers the others, so it is the one a path
   // shows. It is kept (at the place of the first), as `readMountRoots` does with mountinfo, so the device and the folder of a mount point come from one entry.
   const visible = new Map<string, RawMount>();
-  for (const line of text.split("\n")) {
-    const f = line.split(" ");
-    if (f.length < 3) continue;
-    const mountpoint = unescapeMount(f[1] as string);
-    visible.set(mountpoint, { device: unescapeMount(f[0] as string), mountpoint, fstype: f[2] as string });
+  const len = text.length;
+  for (let start = 0; start < len; ) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = len;
+    const s1 = text.indexOf(" ", start);
+    if (s1 > start && s1 < end) {
+      const s2 = text.indexOf(" ", s1 + 1);
+      if (s2 > s1 + 1 && s2 < end) {
+        let s3 = text.indexOf(" ", s2 + 1);
+        if (s3 < 0 || s3 > end) s3 = end;
+        if (s3 > s2 + 1) {
+          const mountpoint = unescapeMount(text.slice(s1 + 1, s2));
+          visible.set(mountpoint, {
+            device: unescapeMount(text.slice(start, s1)),
+            mountpoint,
+            fstype: text.slice(s2 + 1, s3),
+          });
+        }
+      }
+    }
+    start = end + 1;
   }
   return [...visible.values()];
 }
@@ -205,16 +221,56 @@ interface MountInfo extends RawMount {
   fsroot: string;
 }
 
+function isMajorMinor(text: string, start: number, end: number): boolean {
+  let colon = -1;
+  for (let i = start; i < end; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 58) {
+      if (colon >= 0) return false;
+      colon = i;
+    } else if (c < 48 || c > 57) {
+      return false;
+    }
+  }
+  return colon > start && colon < end - 1;
+}
+
 /** The last mount at a path covers earlier entries. */
 function parseMountInfo(text: string): Map<string, MountInfo> {
   const mounts = new Map<string, MountInfo>();
-  for (const line of text.split("\n")) {
-    const [before, after] = line.split(" - ");
-    const [id, , dev, root, point] = before?.split(" ") ?? [];
-    const [fstype, source] = after?.split(" ") ?? [];
-    if (!id || !dev || !/^\d+:\d+$/.test(dev) || !root || !point || !fstype || !source) continue;
-    const mountpoint = unescapeMount(point);
-    mounts.set(mountpoint, { device: unescapeMount(source), mountpoint, fstype, id, dev, fsroot: unescapeMount(root) });
+  const len = text.length;
+  for (let start = 0; start < len; ) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = len;
+    const sep = text.indexOf(" - ", start);
+    if (sep > start && sep < end) {
+      const s1 = text.indexOf(" ", start);
+      const s2 = s1 > start && s1 < sep ? text.indexOf(" ", s1 + 1) : -1;
+      const s3 = s2 > s1 + 1 && s2 < sep ? text.indexOf(" ", s2 + 1) : -1;
+      const s4 = s3 > s2 + 1 && s3 < sep ? text.indexOf(" ", s3 + 1) : -1;
+      let s5 = s4 > s3 + 1 && s4 < sep ? text.indexOf(" ", s4 + 1) : -1;
+      if (s5 < 0 || s5 > sep) s5 = sep;
+      if (s4 > s3 + 1 && s5 > s4 + 1 && isMajorMinor(text, s2 + 1, s3)) {
+        const afterStart = sep + 3;
+        const a1 = text.indexOf(" ", afterStart);
+        if (a1 > afterStart && a1 < end) {
+          let a2 = text.indexOf(" ", a1 + 1);
+          if (a2 < 0 || a2 > end) a2 = end;
+          if (a2 > a1 + 1) {
+            const mountpoint = unescapeMount(text.slice(s4 + 1, s5));
+            mounts.set(mountpoint, {
+              device: unescapeMount(text.slice(a1 + 1, a2)),
+              mountpoint,
+              fstype: text.slice(afterStart, a1),
+              id: text.slice(start, s1),
+              dev: text.slice(s2 + 1, s3),
+              fsroot: unescapeMount(text.slice(s3 + 1, s4)),
+            });
+          }
+        }
+      }
+    }
+    start = end + 1;
   }
   return mounts;
 }
@@ -228,7 +284,7 @@ function aliasesFor(table: Map<string, MountInfo>, backing = false) {
   const points = new Set(table.keys());
   const underRoot = (p: string, base: string) => base === "/" || under(p, base);
   const coordinate = (p: string, m: MountInfo) => path.posix.join(m.fsroot, path.posix.relative(m.mountpoint, p));
-  const key = (m: MountInfo) => backing ? JSON.stringify([m.fstype, m.device, m.fstype === "btrfs" ? "" : m.dev]) : m.dev;
+  const key = (m: MountInfo) => backing ? `${m.fstype}\0${m.device}\0${m.fstype === "btrfs" ? "" : m.dev}` : m.dev;
   const devices = new Map<string, MountInfo[]>();
   for (const m of table.values()) {
     const mounts = devices.get(key(m)) ?? [];
@@ -291,13 +347,16 @@ export async function fillMountPolicy(root: string, procMounts: string, kubeletP
 async function policyFromTable(root: string, procMounts: string, kubeletPodsDir: string, text: string): Promise<FillMountPolicy> {
   const info = parseMountInfo(text);
   const mounts = info.size ? [...info.values()] : await mountTableForFill(root, procMounts);
-  const table = new Map(mounts.map((m) => [m.mountpoint, m]));
+  const table = new Map<string, FillMount>();
+  for (const m of mounts) table.set(m.mountpoint, m);
   const points = new Set(table.keys());
-  const aliases = aliasesFor(info, true);
+  let aliases: ((virtual: string) => string[]) | undefined;
   const pods = kubeletPodsDir.replace(/\/+$/, "");
   const runtime = (p: string) => isRuntime(p, pods) || !!runtimeParent(p, pods);
-  const pathsOutsideRuntime = new Set([...info.values()]
-    .filter((m) => !runtime(m.mountpoint)).map((m) => m.dev));
+  const pathsOutsideRuntime = new Set<string>();
+  for (const m of info.values()) {
+    if (!runtime(m.mountpoint)) pathsOutsideRuntime.add(m.dev);
+  }
   const localStorage = (m: FillMount) => !PSEUDO.has(m.fstype) && !networkKind(m.fstype)
     && m.fstype !== "tmpfs" && m.fstype !== "shm" && isStorage(m);
   const allowed = (m: FillMount) => {
@@ -305,15 +364,14 @@ async function policyFromTable(root: string, procMounts: string, kubeletPodsDir:
     if (runtime(m.mountpoint)) return m.fsroot === "/" && !!m.dev && !pathsOutsideRuntime.has(m.dev);
     return !HIDDEN_PREFIXES.some((p) => under(m.mountpoint, p));
   };
-  const eligibleMounts = new Set(mounts.filter(allowed));
+  const eligibleMounts = new Set<FillMount>();
+  for (const m of mounts) if (allowed(m)) eligibleMounts.add(m);
   const mount = (p: string) => table.get(mountOf(points, p));
-  const excludedMount = (p: string) => {
-    const m = mount(p);
-    return !!m && !eligibleMounts.has(m) && !(m.mountpoint === "/" && m.fstype === "overlay");
-  };
+  const excludedMountOf = (m: FillMount | undefined) => !!m && !eligibleMounts.has(m) && !(m.mountpoint === "/" && m.fstype === "overlay");
+  const excludedMount = (p: string) => excludedMountOf(mount(p));
   const eligible = (p: string) => {
     const m = mount(p);
-    if (excludedMount(p) || SYSTEM_VOLUMES.some((q) => under(p, q))) return false;
+    if (excludedMountOf(m) || SYSTEM_VOLUMES.some((q) => under(p, q))) return false;
     if (runtime(p)) return !!m && runtime(m.mountpoint);
     return !HIDDEN_PREFIXES.some((q) => under(p, q));
   };
@@ -328,26 +386,59 @@ async function policyFromTable(root: string, procMounts: string, kubeletPodsDir:
   const boundary = (p: string) => points.has(p) || !eligible(p);
   const rejectedPath = (p: string) => runtime(p) || SYSTEM_VOLUMES.some((q) => under(p, q))
     || HIDDEN_PREFIXES.some((q) => under(p, q));
+  const layoutCache = new Map<string, string>();
   /**
    * A mount below the scan root can change the walk only when the walk can reach it. An automatic walk never enters a
    * rejected path or a nested mount. A foreground walk never enters a nested mount on another device.
    */
-  const reachable = (p: string, scanRoot: string, automatic: boolean) => {
-    if (!under(p, scanRoot)) return false;
-    const m = table.get(p)!;
-    if (!automatic && !eligibleMounts.has(m) && rejectedPath(p)) return false;
-    for (let parent = path.posix.dirname(p); parent !== scanRoot && under(parent, scanRoot); parent = path.posix.dirname(parent)) {
-      const nested = table.get(parent);
-      const blocked = automatic ? boundary(parent) : !!nested && !!nested.dev
-        && !!mount(path.posix.dirname(parent))?.dev && nested.dev !== mount(path.posix.dirname(parent))!.dev
-        && !sameSubvolume(path.posix.dirname(parent), parent);
-      if (blocked) return false;
+  const computeLayout = (scanRoot: string, automatic: boolean): string => {
+    const key = `${automatic ? "1" : "0"}\0${scanRoot}`;
+    const cached = layoutCache.get(key);
+    if (cached !== undefined) return cached;
+    // Memoize per-ancestor reachability so thousands of pod mounts sharing
+    // `/var/lib/kubelet/pods` resolve their shared ancestors once.
+    const ancestorBlocked = new Map<string, boolean>();
+    const isBlocked = (parent: string): boolean => {
+      const hit = ancestorBlocked.get(parent);
+      if (hit !== undefined) return hit;
+      const up = path.posix.dirname(parent);
+      let res = up !== scanRoot && under(up, scanRoot) ? isBlocked(up) : false;
+      if (!res) {
+        if (automatic) {
+          res = boundary(parent);
+        } else {
+          const nested = table.get(parent);
+          if (!nested || !nested.dev) res = false;
+          else {
+            const upMount = mount(up);
+            res = !!upMount?.dev && nested.dev !== upMount.dev && !sameSubvolume(up, parent);
+          }
+        }
+      }
+      ancestorBlocked.set(parent, res);
+      return res;
+    };
+    const matched: string[] = [];
+    for (const p of points) {
+      if (under(scanRoot, p)) {
+        matched.push(p);
+        continue;
+      }
+      if (!under(p, scanRoot)) continue;
+      const m = table.get(p)!;
+      if (!automatic && !eligibleMounts.has(m) && rejectedPath(p)) continue;
+      const parent = path.posix.dirname(p);
+      if (parent !== scanRoot && under(parent, scanRoot) && isBlocked(parent)) continue;
+      matched.push(p);
     }
-    return true;
+    matched.sort();
+    const out = JSON.stringify(matched.map(identity));
+    if (layoutCache.size < 64) layoutCache.set(key, out);
+    return out;
   };
   const policy: FillMountPolicy = {
     mounts: [...eligibleMounts],
-    sourcePaths: (p) => aliases(p).slice(1),
+    sourcePaths: (p) => (aliases ??= aliasesFor(info, true))(p).slice(1),
     eligible,
     identity,
     mountpoint: (p: string) => mount(p)?.mountpoint,
@@ -361,8 +452,7 @@ async function policyFromTable(root: string, procMounts: string, kubeletPodsDir:
       const current = await policyFromTable(root, procMounts, kubeletPodsDir, next);
       return current.points.size ? current : undefined;
     },
-    layout: (scanRoot: string, automatic: boolean) => JSON.stringify([...points]
-      .filter((p) => under(scanRoot, p) || reachable(p, scanRoot, automatic)).sort().map(identity)),
+    layout: computeLayout,
     sameSubvolumeMount: sameSubvolume,
     boundary,
     device: (p: string) => {
@@ -465,23 +555,30 @@ const PUBLIC_RUNTIME_PREFIXES = [
 ];
 
 function isRuntime(mountpoint: string, kubeletDir: string): boolean {
-  return (kubeletDir !== "" && under(mountpoint, kubeletDir)) || PUBLIC_RUNTIME_PREFIXES.some((p) => under(mountpoint, p))
-    || /\/(?:[^/]+-)?kubelet\/pods(?:\/|$)/.test(mountpoint)
-    || /\/k3s\/(?:agent\/)?(?:kubelet|containerd)(?:\/|$)/.test(mountpoint);
+  if (kubeletDir !== "" && under(mountpoint, kubeletDir)) return true;
+  for (let i = 0; i < PUBLIC_RUNTIME_PREFIXES.length; i++) {
+    if (under(mountpoint, PUBLIC_RUNTIME_PREFIXES[i]!)) return true;
+  }
+  if (mountpoint.includes("kubelet") && /\/(?:[^/]+-)?kubelet\/pods(?:\/|$)/.test(mountpoint)) return true;
+  if (mountpoint.includes("/k3s/") && /\/k3s\/(?:agent\/)?(?:kubelet|containerd)(?:\/|$)/.test(mountpoint)) return true;
+  return false;
 }
 
 const GROUP_SAMPLE_LIMIT = 64;
+const CONTAINERD_GROUPS = new Set(["sandbox", "sandboxes", "image-volumes", "snapshots"]);
 
 /** Find the shared folder above per-container or per-pod IDs. */
 function runtimeParent(mountpoint: string, pods: string): string | undefined {
   if (pods && under(mountpoint, pods)) return pods;
+  if (!mountpoint.includes("kubelet") && !mountpoint.includes("containerd")) return undefined;
   const parts = mountpoint.split("/");
   let containerd = false;
-  for (const [i, part] of parts.entries()) {
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
     containerd ||= part === "containerd" || part.startsWith("io.containerd.");
     if (part === "pods" && /^(?:.+-)?kubelet$/.test(parts[i - 1] ?? "")) return parts.slice(0, i + 1).join("/");
     if (part === "io.containerd.runtime.v2.task") return parts.slice(0, i + 2).join("/");
-    if (containerd && ["sandbox", "sandboxes", "image-volumes", "snapshots"].includes(part)) {
+    if (containerd && CONTAINERD_GROUPS.has(part)) {
       return parts.slice(0, i + 1).join("/");
     }
   }
@@ -617,17 +714,154 @@ async function mountSize(root: string, m: RawMount, history = false): Promise<Mo
   }
 }
 
+function isExcludedEntry(mountPath: string, fsType: string, kubeletDir: string): boolean {
+  if (PSEUDO.has(fsType)) return true;
+  for (let i = 0; i < HIDDEN_PREFIXES.length; i++) {
+    const p = HIDDEN_PREFIXES[i]!;
+    if (mountPath === p || mountPath.startsWith(p + "/")) return true;
+  }
+  return isRuntime(mountPath, kubeletDir);
+}
+
+export interface WatchMountSnapshot {
+  unchanged: boolean;
+  visibleKey: string;
+  rawCount: number;
+  all: Mount[];
+  excluded: number;
+  roots: Map<string, string>;
+  identities: Map<string, string>;
+}
+
+/**
+ * Single-read mount table snapshot for FanWatch startup and reconciliation.
+ * Reads `mountinfo` once when available (falling back to a single `mounts` read
+ * when `mountinfo` is absent) instead of reading `/proc` three separate times.
+ * When `prevVisibleKey` matches the visible mount set (only excluded runtime
+ * mounts changed), skips `statfs()` probes entirely.
+ */
+export async function readWatchMountSnapshot(
+  root: string,
+  procMounts: string,
+  kubeletPodsDir = "",
+  prevVisibleKey?: string,
+): Promise<WatchMountSnapshot> {
+  const kubeletDir = kubeletBase(kubeletPodsDir);
+  const infoText = await readMountInfoText(root, procMounts);
+  const rawVisible: RawMount[] = [];
+  const roots = new Map<string, string>();
+  const identities = new Map<string, string>();
+  let excluded = 0;
+  if (infoText) {
+    const visible = new Map<string, MountInfo>();
+    const len = infoText.length;
+    for (let start = 0; start < len; ) {
+      let end = infoText.indexOf("\n", start);
+      if (end < 0) end = len;
+      const sep = infoText.indexOf(" - ", start);
+      if (sep > start && sep < end) {
+        const s1 = infoText.indexOf(" ", start);
+        const s2 = s1 > start && s1 < sep ? infoText.indexOf(" ", s1 + 1) : -1;
+        const s3 = s2 > s1 + 1 && s2 < sep ? infoText.indexOf(" ", s2 + 1) : -1;
+        const s4 = s3 > s2 + 1 && s3 < sep ? infoText.indexOf(" ", s3 + 1) : -1;
+        let s5 = s4 > s3 + 1 && s4 < sep ? infoText.indexOf(" ", s4 + 1) : -1;
+        if (s5 < 0 || s5 > sep) s5 = sep;
+        if (s4 > s3 + 1 && s5 > s4 + 1 && isMajorMinor(infoText, s2 + 1, s3)) {
+          const afterStart = sep + 3;
+          const a1 = infoText.indexOf(" ", afterStart);
+          if (a1 > afterStart && a1 < end) {
+            let a2 = infoText.indexOf(" ", a1 + 1);
+            if (a2 < 0 || a2 > end) a2 = end;
+            if (a2 > a1 + 1) {
+              const mountpoint = unescapeMount(infoText.slice(s4 + 1, s5));
+              const fstype = infoText.slice(afterStart, a1);
+              if (isExcludedEntry(mountpoint, fstype, kubeletDir)) excluded++;
+              visible.set(mountpoint, {
+                device: unescapeMount(infoText.slice(a1 + 1, a2)),
+                mountpoint,
+                fstype,
+                id: infoText.slice(start, s1),
+                dev: infoText.slice(s2 + 1, s3),
+                fsroot: unescapeMount(infoText.slice(s3 + 1, s4)),
+              });
+            }
+          }
+        }
+      }
+      start = end + 1;
+    }
+    for (const m of visible.values()) {
+      if (normallyVisible(m, kubeletDir)) {
+        rawVisible.push(m);
+        roots.set(m.mountpoint, m.fsroot);
+        identities.set(m.mountpoint, `${m.id}\0${m.dev}`);
+      }
+    }
+  } else {
+    const tableText = await readMountTable(root, procMounts);
+    const visible = new Map<string, RawMount>();
+    const len = tableText.length;
+    for (let start = 0; start < len; ) {
+      let end = tableText.indexOf("\n", start);
+      if (end < 0) end = len;
+      const s1 = tableText.indexOf(" ", start);
+      if (s1 > start && s1 < end) {
+        const s2 = tableText.indexOf(" ", s1 + 1);
+        if (s2 > s1 + 1 && s2 < end) {
+          let s3 = tableText.indexOf(" ", s2 + 1);
+          if (s3 < 0 || s3 > end) s3 = end;
+          if (s3 > s2 + 1) {
+            const mountpoint = unescapeMount(tableText.slice(s1 + 1, s2));
+            const fstype = tableText.slice(s2 + 1, s3);
+            if (isExcludedEntry(mountpoint, fstype, kubeletDir)) excluded++;
+            visible.set(mountpoint, {
+              device: unescapeMount(tableText.slice(start, s1)),
+              mountpoint,
+              fstype,
+            });
+          }
+        }
+      }
+      start = end + 1;
+    }
+    for (const m of visible.values()) {
+      if (normallyVisible(m, kubeletDir)) rawVisible.push(m);
+    }
+  }
+  const visibleKey = rawVisible
+    .map((m) => `${m.mountpoint}\0${m.device}\0${m.fstype}\0${roots.get(m.mountpoint) ?? ""}\0${identities.get(m.mountpoint) ?? ""}`)
+    .sort()
+    .join("\n");
+  if (prevVisibleKey !== undefined && visibleKey === prevVisibleKey) {
+    return { unchanged: true, visibleKey, rawCount: rawVisible.length, all: [], excluded, roots, identities };
+  }
+  const all = await mountSizes(root, rawVisible);
+  return { unchanged: false, visibleKey, rawCount: rawVisible.length, all, excluded, roots, identities };
+}
+
 /** Count mount-table entries excluded because they are virtual or deliberately hidden runtime filesystems. */
 export async function countMountExclusions(root: string, procMounts: string, kubeletPodsDir = ""): Promise<number> {
   const text = await readMountTable(root, procMounts);
   const kubeletDir = kubeletBase(kubeletPodsDir);
   let count = 0;
-  for (const line of text.split("\n")) {
-    const fields = line.split(" ");
-    if (fields.length < 3) continue;
-    const mountPath = unescapeMount(fields[1] as string);
-    const fsType = fields[2] as string;
-    if (PSEUDO.has(fsType) || HIDDEN_PREFIXES.some((p) => mountPath === p || mountPath.startsWith(p + "/")) || isRuntime(mountPath, kubeletDir)) count++;
+  const len = text.length;
+  for (let start = 0; start < len; ) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = len;
+    const s1 = text.indexOf(" ", start);
+    if (s1 > start && s1 < end) {
+      const s2 = text.indexOf(" ", s1 + 1);
+      if (s2 > s1 + 1 && s2 < end) {
+        let s3 = text.indexOf(" ", s2 + 1);
+        if (s3 < 0 || s3 > end) s3 = end;
+        if (s3 > s2 + 1) {
+          const mountPath = unescapeMount(text.slice(s1 + 1, s2));
+          const fsType = text.slice(s2 + 1, s3);
+          if (isExcludedEntry(mountPath, fsType, kubeletDir)) count++;
+        }
+      }
+    }
+    start = end + 1;
   }
   return count;
 }

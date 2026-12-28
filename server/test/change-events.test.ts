@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import { gzipSync } from "node:zlib";
+import * as zlib from "node:zlib";
+import { Readable } from "node:stream";
 import path from "node:path";
 import { EventBus, type Subscriber } from "../src/events/bus.ts";
 import { formatCursor, parseCursor } from "../src/events/cursor.ts";
 import { DirWatchers } from "../src/events/dirwatch.ts";
 import { Filter, filterFromParams } from "../src/events/filter.ts";
-import { Journal, JournalGap, lineSeq } from "../src/events/journal.ts";
+import { createZstdFrameSplitterDecompressor, decompressZstdFrames, HAS_ZSTD, Journal, JournalGap, lineSeq, nextZstdFrameSize } from "../src/events/journal.ts";
 import { LabelRules } from "../src/events/labels.ts";
 import { ownState } from "../src/events/own-state.ts";
 import { subscriberBody } from "../src/events/stream.ts";
@@ -1414,4 +1416,82 @@ test("journal: packed segment flush, clean restart/reopen (scanTail), multi-fram
   assert.equal(upgraded.head, 2);
   assert.deepEqual(await readAll(upgraded, 0, 2), [2001, 2002]);
   await upgraded.close();
+});
+
+test("journal: RFC 8878 zstd frame splitter decodes multi-frame streams across arbitrary chunk boundaries and rejects bad frames", async () => {
+  assert.equal(HAS_ZSTD, true, "Node 22+ must enable zstd via single-frame probe");
+  const zstdCompressSync = (zlib as unknown as { zstdCompressSync: (b: Buffer) => Buffer }).zstdCompressSync;
+  const p1 = Buffer.from("line-1\n");
+  const p2 = Buffer.from("R".repeat(160_000) + "\n"); // triggers RLE blocks
+  const p3 = Buffer.from(Array.from({ length: 4000 }, (_, i) => `{"seq":${i},"v":"${(i * 2654435761) >>> 0}"}\n`).join(""));
+  const p4 = Buffer.alloc(0);
+  const f1 = zstdCompressSync(p1);
+  const f2 = zstdCompressSync(p2);
+  const f3 = zstdCompressSync(p3);
+  const f4 = zstdCompressSync(p4);
+  // RFC 8878 skippable frame (magic 0x184d2a50 + 4-byte length + payload).
+  const skip = Buffer.alloc(12);
+  skip.writeUInt32LE(0x184d2a50, 0);
+  skip.writeUInt32LE(4, 4);
+  skip.write("SKIP", 8, "ascii");
+
+  const combined = Buffer.concat([f1, skip, f2, f3, f4]);
+  const expected = Buffer.concat([p1, p2, p3, p4]);
+
+  // Exact frame length detection & truncation handling.
+  for (let cut = 0; cut < f1.length; cut++) {
+    assert.equal(nextZstdFrameSize(f1.subarray(0, cut)), 0, `truncated prefix ${cut} must return 0`);
+  }
+  assert.equal(nextZstdFrameSize(f1), f1.length);
+  assert.equal(nextZstdFrameSize(skip), skip.length);
+  assert.equal(nextZstdFrameSize(f2), f2.length);
+  assert.equal(nextZstdFrameSize(f3), f3.length);
+  assert.equal(nextZstdFrameSize(f4), f4.length);
+  assert.equal(nextZstdFrameSize(Buffer.from([0x00, 0x01, 0x02, 0x03, 0x00])), -1);
+  // Reserved bit 3 set in frame header descriptor must return -1.
+  assert.equal(nextZstdFrameSize(Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x08])), -1);
+
+  // Buffer-level multi-frame decompression and maxOutputLength enforcement.
+  const decompressed = await decompressZstdFrames(combined, expected.length);
+  assert.deepEqual(decompressed, expected);
+  await assert.rejects(decompressZstdFrames(combined, expected.length - 1), /limit|exceeds|length|larger than|ERR_BUFFER_TOO_LARGE/i);
+
+  // Streaming splitter across odd 7-byte chunk boundaries (including splitting inside headers and blocks).
+  for (const step of [1, 7, 1024]) {
+    const pieces: Buffer[] = [];
+    for (let i = 0; i < combined.length; i += step) {
+      pieces.push(combined.subarray(i, Math.min(combined.length, i + step)));
+    }
+    const out: Buffer[] = [];
+    const stream = Readable.from(pieces).pipe(createZstdFrameSplitterDecompressor(16 * 1024));
+    for await (const chunk of stream) out.push(chunk as Buffer);
+    assert.deepEqual(Buffer.concat(out), expected, `splitter mismatch for chunk step=${step}`);
+  }
+
+  // Truncated trailing frame errors cleanly on stream end.
+  await assert.rejects(async () => {
+    const stream = Readable.from([combined.subarray(0, combined.length - 1)]).pipe(createZstdFrameSplitterDecompressor());
+    for await (const _ of stream) { /* consume */ }
+  }, /truncated zstd frame/);
+});
+
+test("EventBus: publishEntryBuf incremental decimal sequence encoder handles carry boundaries", async () => {
+  const b = bus();
+  await b.whenServing();
+  const sub = await b.subscribe(new Filter(), undefined, "socket");
+  const p = Buffer.from("/seq/test");
+  for (let i = 1; i <= 110; i++) {
+    b.publishEntryBuf(1, false, p, 0, p.length, 1000 + i);
+  }
+  const got: number[] = [];
+  while (got.length < 110) {
+    const chunk = await sub.nextChunk();
+    assert.ok(chunk);
+    for (const line of chunk.toString("utf8").trimEnd().split("\n")) {
+      const parsed = JSON.parse(line) as { kind: string; cursor: string };
+      if (parsed.kind === "create") got.push(Number(parsed.cursor.split(":")[2]));
+    }
+  }
+  assert.deepEqual(got, Array.from({ length: 110 }, (_, i) => i + 1));
+  sub.close();
 });

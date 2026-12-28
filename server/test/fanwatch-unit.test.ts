@@ -167,3 +167,9 @@ test("directory rename drops every cached path", { skip }, () => {
   assert.deepEqual(lines.slice(0, -1), ["R d /work/dest\t/work/moved"]);
   assert.match(lines.at(-1)!, /hits=2 misses=3 .*unresolved=3 emitted=1/);
 });
+
+test("directory rename invalidates only the affected filesystem and keeps other filesystems warm", { skip }, () => {
+  const lines = run("dir-rename-cross-fs", "/work");
+  assert.deepEqual(lines.slice(0, -1), ["R d /work/dest\t/work/moved", "C f /data/keep/ok"]);
+  assert.match(lines.at(-1)!, /hits=3 misses=1 .*unresolved=1 emitted=2/);
+});

@@ -565,6 +565,9 @@ export class EventBus {
   private readonly nodePlain: boolean;
   private readonly nodePart: string;
   private readonly kindDirBufs: Buffer[];
+  private lastSeqVal = -1;
+  private readonly seqRaw = Buffer.allocUnsafe(24);
+  private seqLen = 0;
   private lastTimeVal = -1;
   private readonly midTimeRaw = Buffer.allocUnsafe(36);
   private midTimeSlice: Buffer = B_MID_TIME;
@@ -759,7 +762,23 @@ export class EventBus {
             let p = off;
             dst.set(prefixBuf, p);
             p += prefixBuf.length;
-            p = writeUintAscii(dst, p, seq);
+            if (seq === this.lastSeqVal + 1 && this.seqLen > 0) {
+              this.lastSeqVal = seq;
+              let i = this.seqLen - 1;
+              while (i >= 0 && this.seqRaw[i] === 0x39) {
+                this.seqRaw[i--] = 0x30;
+              }
+              if (i >= 0) {
+                this.seqRaw[i]!++;
+              } else {
+                this.seqRaw[0] = 0x31;
+                this.seqRaw[this.seqLen++] = 0x30;
+              }
+            } else {
+              this.lastSeqVal = seq;
+              this.seqLen = writeUintAscii(this.seqRaw, 0, seq);
+            }
+            for (let j = 0; j < this.seqLen; j++) dst[p++] = this.seqRaw[j]!;
             if (time !== this.lastTimeVal) {
               this.lastTimeVal = time;
               this.midTimeRaw.set(B_MID_TIME, 0);

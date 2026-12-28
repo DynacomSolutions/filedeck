@@ -955,3 +955,144 @@ test("fanwatch: mixed entry and move stdout chunk delivers both fast-path entrie
   await b.close();
   s.done();
 });
+
+test("fanwatch: rapid #mounts bursts are coalesced into a single reconcile", async () => {
+  const stdinLines: string[] = [];
+  const s = setup({ reconcileDebounceMs: 60 });
+  s.proc.stdin = { write: (line: string) => void stdinLines.push(line) };
+  fs.mkdirSync(path.join(s.root, "extra"), { recursive: true });
+  await s.w.start();
+  s.w.line("#caps rename=1 target=1 unlimited=1 cache=16384 mounts=1 update=1");
+  s.w.line("#ready 2");
+  await sleep(40);
+
+  fs.appendFileSync(s.mounts, "/dev/c /extra ext4 rw 0 0\n");
+  // Emit a rapid burst of 10 #mounts signals inside the debounce window.
+  for (let i = 0; i < 10; i++) s.w.line("#mounts");
+  await until(() => stdinLines.length >= 1, 5000);
+  await sleep(100);
+  assert.deepEqual(stdinLines, [`add ${path.join(s.root, "extra")}\n`]);
+  assert.deepEqual(s.stale, ["/extra"]);
+  s.w.stop();
+  s.done();
+});
+
+test("fanwatch: fast unmount and remount at the same path inside the debounce window is detected", async () => {
+  const stdinLines: string[] = [];
+  const procDir = fs.mkdtempSync(path.join(os.tmpdir(), "fanwatch-proc-"));
+  const mountsPath = path.join(procDir, "mounts");
+  const infoPath = path.join(procDir, "mountinfo");
+  cleanups.push(() => fs.rmSync(procDir, { recursive: true, force: true }));
+  fs.writeFileSync(mountsPath, "/dev/a / ext4 rw 0 0\n/dev/b /data ext4 rw 0 0\n");
+  const writeInfo = (dataId: number, dataDev = "8:2") => {
+    fs.writeFileSync(infoPath, [
+      "10 1 8:1 / / rw - ext4 /dev/a rw",
+      `${dataId} 10 ${dataDev} / /data rw - ext4 /dev/b rw`,
+    ].join("\n") + "\n");
+  };
+  writeInfo(11);
+  const s = setup({ procMounts: mountsPath, reconcileDebounceMs: 60 });
+  s.proc.stdin = { write: (line: string) => void stdinLines.push(line) };
+  await s.w.start();
+  s.w.line("#caps rename=1 target=1 unlimited=1 cache=16384 mounts=1 update=1");
+  s.w.line("#ready 2");
+  await sleep(40);
+
+  // Unmount and remount /data with identical device, fstype and fsroot, but a new mount ID, within one debounce window.
+  writeInfo(42);
+  s.w.line("#mounts");
+  s.w.line("#mounts");
+  await until(() => stdinLines.length >= 2, 5000);
+  assert.deepEqual(stdinLines, [
+    `del ${path.join(s.root, "data")}\n`,
+    `add ${path.join(s.root, "data")}\n`,
+  ]);
+  assert.deepEqual(s.stale, ["/data"]);
+  s.w.stop();
+  s.done();
+});
+
+test("fanwatch: handover flushes a pending debounced mount change before ending the session", async () => {
+  const stdinLines: string[] = [];
+  const ended: Array<{ id: number; clean: boolean }> = [];
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fanwatch-root-")));
+  fs.mkdirSync(path.join(root, "data"));
+  const mounts = path.join(os.tmpdir(), `fanwatch-mounts-${process.pid}-${Math.random().toString(36).slice(2)}`);
+  fs.writeFileSync(mounts, "/dev/a / ext4 rw 0 0\n/dev/b /data xfs rw 0 0\n");
+  cleanups.push(() => (fs.rmSync(mounts, { force: true }), fs.rmSync(root, { recursive: true, force: true })));
+  const stale: string[] = [];
+  const proc = new Fake();
+  const store = {
+    ...pendingFake(),
+    applyChanged: async () => {},
+    markStale: (v: string) => void stale.push(v),
+    sessionStart: async () => 7,
+    sessionTick: async () => ({ since: Date.now(), minEpoch: null, newer: true }),
+    sessionEnd: async (id: number, clean: boolean) => {
+      ended.push({ id, clean });
+    },
+  };
+  const w = new FanWatch(store, {
+    helper: "fake",
+    root,
+    procMounts: mounts,
+    settleMs: 40,
+    modifyMs: 300,
+    reconcileDebounceMs: 500,
+    handoverMs: 10,
+    spawn: () => proc,
+  });
+  proc.stdin = {
+    write: (line: string) => {
+      stdinLines.push(line);
+      if (line === "sync\n") queueMicrotask(() => w.line("#sync"));
+    },
+  };
+  await w.start();
+  w.line("#caps rename=1 target=1 unlimited=1 cache=16384 mounts=1 update=1");
+  w.line("#ready 2");
+  await until(() => w.status().ready, 2000);
+  await sleep(30);
+
+  // Swap the device at /data and trigger #mounts right before handover (inside the 500 ms debounce window).
+  fs.writeFileSync(mounts, "/dev/a / ext4 rw 0 0\n/dev/newdisk /data ext4 rw 0 0\n");
+  w.line("#mounts");
+  await w.handover(20);
+  assert.ok(stale.includes("/data"), "pending mount change must mark /data stale before handover ends");
+  assert.deepEqual(ended, [{ id: 7, clean: true }]);
+});
+
+test("fanwatch: one escaped or non-ASCII line in a stdout chunk does not break fast-path clean lines", async () => {
+  const b = new EventBus({ node: "n1", journal: { dir: null } });
+  await b.whenServing();
+  const s = setup({ bus: b, settleMs: 20 });
+  await s.w.start();
+  s.proc.stdout.write("#ready 2\n");
+  await until(() => b.ready, 2000);
+  const sub = await b.subscribe(new Filter(), undefined, "socket");
+  const chunk =
+    `C f ${s.root}/data/clean1.txt\n` +
+    `W f ${s.root}/data/café.txt\n` +
+    `M f ${s.root}/data/with\\\\slash\\x0a1.txt\n` +
+    `D f ${s.root}/data/clean2.txt\n`;
+  s.proc.stdout.write(chunk);
+  const got: { kind: string; path: string }[] = [];
+  while (got.length < 4) {
+    const buf = await sub.nextChunk();
+    assert.ok(buf);
+    for (const line of buf.toString("utf8").trimEnd().split("\n")) {
+      const parsed = JSON.parse(line) as { kind: string; path: string };
+      if (parsed.kind !== "ready") got.push(parsed);
+    }
+  }
+  assert.deepEqual(got.map((e) => [e.kind, e.path]), [
+    ["create", "/data/clean1.txt"],
+    ["close_write", "/data/café.txt"],
+    ["modify", "/data/with\\slash\n1.txt"],
+    ["delete", "/data/clean2.txt"],
+  ]);
+  sub.close();
+  s.w.stop();
+  await b.close();
+  s.done();
+});

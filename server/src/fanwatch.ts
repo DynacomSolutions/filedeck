@@ -4,7 +4,7 @@ import { spawn as nodeSpawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { EventEmitter } from "node:events";
 import type { Readable } from "node:stream";
-import { countMountExclusions, listMounts, readMountRoots, type Mount } from "./mounts.ts";
+import { readWatchMountSnapshot, type Mount } from "./mounts.ts";
 import { isReservedName } from "./paths.ts";
 import type { EventBus } from "./events/bus.ts";
 import type { OwnStateCheck } from "./events/own-state.ts";
@@ -62,10 +62,18 @@ function hasCtrlExceptLfTab(buf: Buffer): boolean {
 }
 
 function bufMatchAt(buf: Buffer, off: number, needle: Buffer): boolean {
-  const nlen = needle.length;
-  if (buf[off + nlen - 1] !== needle[nlen - 1]) return false;
-  for (let i = 0; i < nlen - 1; i++) {
+  let i = needle.length - 1;
+  for (; i >= 0; i--) {
     if (buf[off + i] !== needle[i]) return false;
+  }
+  return true;
+}
+
+/** Per-line clean ASCII check when the full chunk contained a non-ASCII, quote, backslash or control byte elsewhere. */
+function isCleanAsciiSlice(buf: Buffer, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const c = buf[i]!;
+    if (c < 0x20 || c >= 0x7f || c === 0x22 || c === 0x5c) return false;
   }
   return true;
 }
@@ -119,6 +127,8 @@ export interface FanWatchOptions {
   sessionMs?: number;
   /** reconcile the host mount table, so new and removed mounts receive watcher coverage */
   reconcileMs?: number;
+  /** coalesce rapid `#mounts` bursts from the helper before reading `/proc` (default 250 ms) */
+  reconcileDebounceMs?: number;
   /** the event bus every change is published to (default: none) */
   bus?: EventBus;
   /**
@@ -202,6 +212,7 @@ const FLUSH_MAX = 2000;
 const DRAIN_BATCH = 256;
 const SESSION_MS = 1000;
 const RECONCILE_MS = 30_000;
+const RECONCILE_DEBOUNCE_MS = 250;
 
 /** Agent virtual path of a helper path (as the helper's mount namespace sees it, i.e. under the agent root), or null outside the root or inside a trash store. */
 export function mapPath(root: string, hostPath: string): string | null {
@@ -279,11 +290,15 @@ export class FanWatch {
   private hasExclude: boolean;
   private sizeStats: SizeWriteStats = { commits: 0, dirtyPaths: 0, lastDirtyPaths: 0, excludedEvents: 0, collapsed: 0, commitSeconds: 0 };
   private reconcileTimer: NodeJS.Timeout | null = null;
+  private reconcileDebounceTimer: NodeJS.Timeout | null = null;
+  private reconcilePromise: Promise<void> | null = null;
+  private mountChangePending = false;
   private reconciling = false;
   private reconcileAgain = false;
   private sessionPending = false;
   private sessionTimer: NodeJS.Timeout | null = null;
   private mountSignature = "";
+  private visibleMountKey: string | undefined;
   private mountEntries = new Map<string, string>();
   private supportsUpdate = false;
   private mountCount = 0;
@@ -344,9 +359,10 @@ export class FanWatch {
     if (!this.o.helper || this.proc || this.stopped) return;
     this.ensureTimer(); // also drains folders a previous run left pending
     try {
-      const all = await listMounts(this.o.root, this.o.procMounts, this.o.kubeletPodsDir);
+      const snap = await readWatchMountSnapshot(this.o.root, this.o.procMounts, this.o.kubeletPodsDir);
+      const all = snap.all;
       this.unsupportedMounts = [];
-      this.excludedMounts = await countMountExclusions(this.o.root, this.o.procMounts, this.o.kubeletPodsDir);
+      this.excludedMounts = snap.excluded;
       const mounts = await this.localMounts(all);
       this.coverageMounts = mounts.map((m) => m.mountpoint);
       this.unwatched = all.filter((m) => m.network || m.unreachable).map((m) => m.mountpoint);
@@ -361,8 +377,9 @@ export class FanWatch {
       this.unwatched.push(...mounts.filter((m) => !kept.has(m.mountpoint)).map((m) => m.mountpoint));
       this.mountCount = all.length;
       this.watchedCount = unique.length;
-      this.mountEntries = await this.entries(mounts);
+      this.mountEntries = this.entriesFromRoots(mounts, snap.roots, snap.identities);
       this.mountSignature = this.formatSignature(this.mountEntries);
+      this.visibleMountKey = all.length === snap.rawCount && !all.some((m) => m.unreachable) ? snap.visibleKey : undefined;
       this.supportsUpdate = false;
       if (!hostPaths.length) return this.warn("no local filesystem under the root");
       if (this.stopped) return;
@@ -407,17 +424,21 @@ export class FanWatch {
         const batchChurn = this.commitMs > 0;
         const hasExclude = this.hasExclude;
         const cleanChunk = isAscii(chunk) && chunk.indexOf(0x5c) < 0 && chunk.indexOf(0x22) < 0 && chunk.indexOf(0x7f) < 0 && !hasCtrlExceptLfTab(chunk);
-        const chunkHasTab = cleanChunk && chunk.indexOf(0x09) >= 0;
-        const hasReserved = cleanChunk && chunk.indexOf(B_RESERVED) >= 0;
-        const maybeOwn = ignore ? (cleanChunk && ignore.hasCandidate ? ignore.hasCandidate(chunk) : true) : false;
+        let nextTab = cleanChunk ? chunk.indexOf(0x09) : -1;
+        let nextReserved = chunk.indexOf(B_RESERVED);
+        let nextOwn = ignore
+          ? (ignore.nextCandidate ? ignore.nextCandidate(chunk, 0) : (ignore.hasCandidate && !ignore.hasCandidate(chunk) ? -1 : -2))
+          : -1;
         const gen = ++this.chunkGen;
         let start = 0;
         let i: number;
         while ((i = chunk.indexOf(0x0a, start)) >= 0) {
           // Fast-path clean ASCII entry lines (C/D/M/W/A) directly on raw Buffer offsets.
           // Move lines (`R`) carry a TAB separator and fall through to `this.line(...)` without
-          // disabling the fast path for the rest of the chunk.
-          if (cleanChunk && i - start > 4 && chunk[start + 1] === 0x20 && chunk[start + 3] === 0x20) {
+          // disabling the fast path for the rest of the chunk. When a chunk contains an isolated
+          // non-ASCII or escaped path, fall back to a per-line ASCII check so the remaining
+          // clean lines in the chunk still stay on the zero-copy path.
+          if (i - start > 4 && chunk[start + 1] === 0x20 && chunk[start + 3] === 0x20) {
             const kc = chunk[start]!;
             const dc = chunk[start + 2]!;
             const kindIdx =
@@ -429,14 +450,21 @@ export class FanWatch {
               : -1;
             if (kindIdx >= 0 && (dc === 102 || dc === 100)) {
               const pStart = start + 4;
-              if (chunkHasTab) {
-                const tabAt = chunk.indexOf(0x09, pStart);
-                if (tabAt >= 0 && tabAt < i) {
-                  if (this.dirtySlots.length || this.chunkTouches.size) this.flushChunkTouches(now);
-                  this.line(chunk.toString("utf8", start, i));
-                  start = i + 1;
-                  continue;
+              if (cleanChunk) {
+                if (nextTab >= 0) {
+                  if (nextTab < pStart) nextTab = chunk.indexOf(0x09, pStart);
+                  if (nextTab >= 0 && nextTab < i) {
+                    if (this.dirtySlots.length || this.chunkTouches.size) this.flushChunkTouches(now);
+                    this.line(chunk.toString("utf8", start, i));
+                    start = i + 1;
+                    continue;
+                  }
                 }
+              } else if (!isCleanAsciiSlice(chunk, pStart, i)) {
+                if (this.dirtySlots.length || this.chunkTouches.size) this.flushChunkTouches(now);
+                this.line(chunk.toString("utf8", start, i));
+                start = i + 1;
+                continue;
               }
               const pLen = i - pStart;
               let vpBuf: Buffer | null = null;
@@ -460,16 +488,24 @@ export class FanWatch {
               start = i + 1;
               if (!vpBuf) continue;
               let vStr: string | undefined;
-              if (hasReserved) {
-                const hit = vpBuf.indexOf(B_RESERVED, vpStart);
-                if (hit >= 0 && hit < vpEnd) {
+              if (nextReserved >= 0 && vpBuf === chunk) {
+                if (nextReserved < vpStart) nextReserved = chunk.indexOf(B_RESERVED, vpStart);
+                if (nextReserved >= 0 && nextReserved < vpEnd) {
                   vStr = vpBuf.toString("latin1", vpStart, vpEnd);
                   if (!mapPath("/", vStr)) continue;
                 }
               }
-              if (maybeOwn) {
-                vStr ??= vpBuf.toString("latin1", vpStart, vpEnd);
-                if (ignore!(vStr)) continue;
+              if (nextOwn !== -1) {
+                if (nextOwn === -2 || vpBuf !== chunk) {
+                  vStr ??= vpBuf.toString("latin1", vpStart, vpEnd);
+                  if (ignore!(vStr)) continue;
+                } else {
+                  if (nextOwn < vpStart) nextOwn = ignore!.nextCandidate!(chunk, vpStart);
+                  if (nextOwn >= 0 && nextOwn < vpEnd) {
+                    vStr ??= vpBuf.toString("latin1", vpStart, vpEnd);
+                    if (ignore!(vStr)) continue;
+                  }
+                }
               }
               const dir = dc === 100;
               bus?.publishEntryBuf(kindIdx, dir, vpBuf, vpStart, vpEnd, busTime);
@@ -565,12 +601,12 @@ export class FanWatch {
   }
 
   /**
-   * What the helper's view depends on: each mount, its filesystem and the folder of it that the mount shows (mountinfo "root").
+   * What the helper's view depends on: each mount, its filesystem, the folder of it that the mount shows (mountinfo "root"),
+   * and its mountinfo identity (`id` + `dev`) so a fast unmount+remount at the same path cannot be missed.
    */
-  private async entries(mounts: Mount[]): Promise<Map<string, string>> {
-    const roots = await readMountRoots(this.o.root, this.o.procMounts);
+  private entriesFromRoots(mounts: Mount[], roots: Map<string, string>, identities?: Map<string, string>): Map<string, string> {
     const out = new Map<string, string>();
-    for (const m of mounts) out.set(m.mountpoint, `${m.device}\0${m.fstype}\0${roots.get(m.mountpoint) ?? ""}`);
+    for (const m of mounts) out.set(m.mountpoint, `${m.device}\0${m.fstype}\0${roots.get(m.mountpoint) ?? ""}\0${identities?.get(m.mountpoint) ?? ""}`);
     return out;
   }
 
@@ -588,33 +624,64 @@ export class FanWatch {
     this.reconcileTimer.unref();
   }
 
-  /** Rebuild helper marks after a mount or bind alias changes. This marks affected trees stale. One run at a time: a change during a run asks for one more. */
-  private async reconcileMounts() {
-    if (this.reconciling) return void (this.reconcileAgain = true);
-    this.reconciling = true;
-    try {
-      do {
-        this.reconcileAgain = false;
-        await this.reconcileOnce();
-      } while (this.reconcileAgain);
-    } finally {
-      this.reconciling = false;
+  /** Coalesce rapid `#mounts` bursts before reading `/proc` so container mount churn never storms reconciliation. */
+  private scheduleReconcile() {
+    if (this.stopped || !this.proc) return;
+    this.mountChangePending = true;
+    if (this.handingOver) {
+      if (this.reconciling) this.reconcileAgain = true;
+      return;
     }
+    const delay = Math.max(0, this.o.reconcileDebounceMs ?? RECONCILE_DEBOUNCE_MS);
+    if (delay === 0) return void this.reconcileMounts();
+    if (this.reconcileDebounceTimer) return;
+    this.reconcileDebounceTimer = setTimeout(() => {
+      this.reconcileDebounceTimer = null;
+      void this.reconcileMounts();
+    }, delay);
+    this.reconcileDebounceTimer.unref();
   }
 
-  private async reconcileOnce() {
-    if (this.stopped || this.handingOver || !this.proc) return;
+  /** Rebuild helper marks after a mount or bind alias changes. This marks affected trees stale. One run at a time: a change during a run asks for one more. */
+  private reconcileMounts(allowDuringHandover = false): Promise<void> {
+    if (this.reconciling) {
+      this.reconcileAgain = true;
+      return this.reconcilePromise ?? Promise.resolve();
+    }
+    this.reconciling = true;
+    let run!: Promise<void>;
+    run = (async () => {
+      try {
+        do {
+          this.reconcileAgain = false;
+          const ok = await this.reconcileOnce(allowDuringHandover);
+          if (ok && !this.reconcileAgain && !this.reconcileDebounceTimer) this.mountChangePending = false;
+        } while (this.reconcileAgain);
+      } finally {
+        this.reconciling = false;
+        if (this.reconcilePromise === run) this.reconcilePromise = null;
+      }
+    })();
+    this.reconcilePromise = run;
+    return run;
+  }
+
+  private async reconcileOnce(allowDuringHandover = false): Promise<boolean> {
+    if (this.stopped || (!allowDuringHandover && this.handingOver) || !this.proc) return false;
     try {
-      const all = await listMounts(this.o.root, this.o.procMounts, this.o.kubeletPodsDir);
-      this.excludedMounts = await countMountExclusions(this.o.root, this.o.procMounts, this.o.kubeletPodsDir);
+      const snap = await readWatchMountSnapshot(this.o.root, this.o.procMounts, this.o.kubeletPodsDir, this.visibleMountKey);
+      this.excludedMounts = snap.excluded;
+      if (snap.unchanged) return true;
+      const all = snap.all;
       const mounts = await this.localMounts(all);
-      const nextEntries = await this.entries(mounts);
+      const nextEntries = this.entriesFromRoots(mounts, snap.roots, snap.identities);
       const signature = this.formatSignature(nextEntries);
       this.mountCount = all.length;
       this.coverageMounts = mounts.map((m) => m.mountpoint);
       const unique = this.limit(mounts);
       const nextMarks = unique.map((m) => m.mountpoint);
       const kept = new Set(nextMarks);
+      const nextVisibleKey = all.length === snap.rawCount && !all.some((m) => m.unreachable) ? snap.visibleKey : undefined;
       if (signature === this.mountSignature) {
         this.unwatched = [...new Set([
           ...all.filter((m) => m.network || m.unreachable).map((m) => m.mountpoint),
@@ -622,7 +689,8 @@ export class FanWatch {
           ...this.unsupportedMounts,
         ])];
         this.o.bus?.setUnwatched(this.unwatched);
-        return;
+        this.visibleMountKey = nextVisibleKey;
+        return true;
       }
       const prevMarks = new Set(this.marks);
       const added: string[] = [];
@@ -665,18 +733,23 @@ export class FanWatch {
           this.o.bus?.setUnwatched(this.unwatched);
           for (const m of affected) this.store.markStale(m);
           this.o.onMountChange?.();
-          return;
+          this.visibleMountKey = nextVisibleKey;
+          return true;
         }
       }
       for (const m of affected) this.store.markStale(m);
       this.note(`mount table changed, restarting coverage for ${affected.length} mount roots`);
       this.mountEntries = nextEntries;
       this.mountSignature = signature;
+      this.visibleMountKey = nextVisibleKey;
       this.o.onMountChange?.();
+      this.endSession(false);
       this.proc.kill();
+      return false;
     } catch (e) {
       this.reconcileError = String((e as Error)?.message ?? e);
       this.note(`mount reconciliation failed: ${this.reconcileError}`);
+      return false;
     }
   }
 
@@ -775,10 +848,19 @@ export class FanWatch {
         // A newer run is watching now, so only what this one has not yet read from its helper can be missing: ask the helper to read what the kernel has queued
         // and wait for its answer. Without that (an old helper, a stuck pipe) the run is not reported clean.
         const synced = await this.sync(1500);
+        if (this.reconcileDebounceTimer) {
+          clearTimeout(this.reconcileDebounceTimer);
+          this.reconcileDebounceTimer = null;
+          this.mountChangePending = true;
+        }
+        if (this.reconcilePromise) await this.reconcilePromise;
+        if (this.mountChangePending) await this.reconcileMounts(true);
         await this.flush();
-        const clean = synced && !this.resume && !this.buf.size && !this.churn.queue.size && !this.mem.size && !this.direct.size && !this.parked.size && !this.retry.length && !this.inflight && !this.draining && !this.taken.size;
-        this.session = null;
-        await this.store.sessionEnd?.(sess.id, clean, this.lostAt);
+        if (this.session === sess) {
+          const clean = synced && !this.resume && !this.mountChangePending && !this.reconcileDebounceTimer && !this.reconciling && !this.buf.size && !this.churn.queue.size && !this.mem.size && !this.direct.size && !this.parked.size && !this.retry.length && !this.inflight && !this.draining && !this.taken.size;
+          this.session = null;
+          await this.store.sessionEnd?.(sess.id, clean, this.lostAt);
+        }
       }
       // changes of the commit interval that is still open reach the store whatever the state of the run: the next process applies them
       if (this.buf.size || this.churn.queue.size || this.direct.size || this.mem.size || this.parked.size || this.retry.length) await this.flush().catch(() => {});
@@ -819,10 +901,13 @@ export class FanWatch {
       else clearInterval(this.timer);
     }
     if (this.reconcileTimer) clearInterval(this.reconcileTimer);
+    if (this.reconcileDebounceTimer) clearTimeout(this.reconcileDebounceTimer);
     if (this.sessionTimer) clearInterval(this.sessionTimer);
     this.sessionTimer = null;
     this.timer = null;
     this.reconcileTimer = null;
+    this.reconcileDebounceTimer = null;
+    this.mountChangePending = false;
     this.buf.clear();
     this.churn.clear();
     this.chunkTouches.clear();
@@ -846,7 +931,7 @@ export class FanWatch {
     if (l === "!overflow") return this.overflow();
     if (l === "#sync") return void this.syncing.slice().forEach((f) => f());
     if (l.startsWith("#stats ")) return void this.stats(l);
-    if (l === "#mounts") return void this.reconcileMounts();
+    if (l === "#mounts") return void this.scheduleReconcile();
     if (l.startsWith("#caps ")) {
       this.caps = l.slice(6);
       this.supportsUpdate = /\bupdate=1\b/.test(this.caps);
