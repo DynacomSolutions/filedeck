@@ -168,6 +168,14 @@ class MountLayoutChanged extends FsError {
   }
 }
 
+interface EntryPatch {
+  patch: Node[];
+  removed: string[];
+  last: Node;
+  mount?: string;
+  subvolumes?: boolean;
+}
+
 interface AutomaticScan {
   policy: FillMountPolicy;
   denied: (path: string) => boolean;
@@ -614,8 +622,13 @@ const rollUp = (changes) => {
     (bump ??= db.prepare("UPDATE sizes SET " + METRICS.map(m => "tot_" + m + " = tot_" + m + " + ?").join(", ") + " WHERE path = ?")).run(...sum, a);
   }
 };
-const commit = ({ items, last, walkStart, walkEnd, spine, leaves, removed }) => {
+const commit = (message) => {
   inTx(() => {
+    if (message.parents) for (const part of message.parents) commitPart(part);
+    else commitPart(message);
+  });
+};
+const commitPart = ({ items, last, walkStart, walkEnd, spine, leaves, removed }) => {
     if (walkStart) db.prepare("INSERT OR REPLACE INTO walking (path, epoch, started) VALUES (?, ?, ?)").run(walkStart.path, fence.epoch, walkStart.started);
     const old = last ? get.get(last.path) : undefined;
     if (removed) for (const path of removed) delTree.run(path, ...below(path));
@@ -633,7 +646,6 @@ const commit = ({ items, last, walkStart, walkEnd, spine, leaves, removed }) => 
       db.prepare("DELETE FROM walking WHERE path = ?").run(walkEnd);
       db.prepare("DELETE FROM partial WHERE path = ? OR (path > ? AND path < ?)").run(walkEnd, ...below(walkEnd));
     }
-  });
 };
 const prepared = new Map();
 const isBusy = (e) => !!e && (e.errcode === 5 || e.errcode === 6 || /database (table )?is locked/i.test(String(e.message)));
@@ -730,6 +742,9 @@ export class SizeStore {
   private inspector?: Worker;
   /** how long a walk waits to leave CPU headroom (see cpu-pace.ts); one budget for all walks of this store */
   readonly pace: Pacer;
+  /** Automatic fill has a separate duty cycle even without a cgroup limit. */
+  fillPacedMs = 0;
+  private watchPolicy?: FillMountPolicy;
   private io = limiter(AHEAD);
   private pending = new Map<number, { w: Worker; res: (rows?: Record<string, unknown>[]) => void; rej: (e: Error) => void }>();
   private seq = 0;
@@ -1923,12 +1938,15 @@ export class SizeStore {
     const checkpoint = async (work = 1) => {
       batchWork += work;
       const elapsed = performance.now() - batchStart;
-      if (batchWork < 128 && elapsed < 10) return;
+      if (batchWork < 128 && elapsed < 2) return;
       canceled();
       const pausedAt = performance.now();
-      // Aim for 5% active time. Bound the pause after a slow I/O operation
-      // and honour the existing explicit opt-out from CPU pacing.
-      if (this.o.cpuShare !== 0) await sleepMs(Math.min(500, Math.max(50, elapsed * 19)));
+      // Target 10 ms of active background work per second. Check between
+      // small batches and keep the existing bound after a slow I/O operation.
+      if (this.o.cpuShare !== 0) {
+        await sleepMs(Math.min(500, Math.max(50, elapsed * 99)));
+        this.fillPacedMs += performance.now() - pausedAt;
+      }
       interrupted();
       while (mode.automatic?.foregroundRunning()) {
         await sleepMs(100);
@@ -2855,8 +2873,8 @@ export class SizeStore {
    * Leave larger or ambiguous changes for an on-demand scan. Nothing is committed
    * until the whole patch and the mount layout have been checked.
    */
-  private async refreshEntries(p: string, st: Stats, policy: FillMountPolicy | undefined, ctl: JobCtl, valid: () => boolean, limitOwn = CACHED) {
-    const epoch = this.epoch, generation = this.switches;
+  private async readEntries(p: string, st: Stats, policy: FillMountPolicy | undefined, ctl: JobCtl, valid: () => boolean, limitOwn: number): Promise<EntryPatch | false> {
+    const epoch = this.epoch;
     const stamp = this.stamp = Math.max(this.nextAt(), this.stamp + 1);
     const pending = [{ path: p, st, parent: undefined as Node | undefined }];
     const patch: Node[] = [];
@@ -2937,17 +2955,37 @@ export class SizeStore {
       }
       addTo(node.tot, node.own);
     }
-    const current = await policy?.refresh();
-    if (!valid() || generation !== this.switches || epoch !== this.epoch || !this.isWriter ||
-        (current !== policy && current?.layout(p, false) !== policy?.layout(p, false))) return false;
     patch.reverse();
     for (const n of patch) if (n.up) addTo(n.up.tot, n.tot);
-    const last = patch.at(-1)!;
-    const mount = policy?.mountpoint(p), subvolumes = policy?.sameSubvolumeMount(p, p);
-    if (this.file === ":memory:") return this.commitInline(last, patch, p, undefined, mount, subvolumes, false, removed);
-    await this.send({ op: "commit", removed, items: patch.map(n => ({ path: n.path, row: rowValues(n), mounts: n.mnts ?? [] })),
-      last: { path: p, dev: last.dev, tot: last.tot, mount, subvolumes } });
-    return true;
+    return { patch, removed, last: patch.at(-1)!, mount: policy?.mountpoint(p), subvolumes: policy?.sameSubvolumeMount(p, p) };
+  }
+
+  /** Only disjoint trees can share this snapshot. Children must commit before
+   * reading their ancestors, which reuse the committed child totals. */
+  private async commitEntries(parts: EntryPatch[], policy: FillMountPolicy | undefined, valid: () => boolean) {
+    if (!parts.length || !valid()) return [];
+    const current = await policy?.refresh();
+    if (!valid() || !this.isWriter) return [];
+    const ready = current === policy ? parts : parts.filter(({ last }) =>
+      current?.layout(last.path, false) === policy?.layout(last.path, false));
+    if (!ready.length) return [];
+    if (this.file === ":memory:") {
+      for (const { last, patch, mount, subvolumes, removed } of ready)
+        this.commitInline(last, patch, last.path, undefined, mount, subvolumes, false, removed);
+    } else {
+      await this.send({ op: "commit", parents: ready.map(({ last, patch, mount, subvolumes, removed }) => ({
+        removed, items: patch.map(n => ({ path: n.path, row: rowValues(n), mounts: n.mnts ?? [] })),
+        last: { path: last.path, dev: last.dev, tot: last.tot, mount, subvolumes },
+      })) });
+    }
+    return ready.map(({ last }) => last.path);
+  }
+
+  private async refreshEntries(p: string, st: Stats, policy: FillMountPolicy | undefined, ctl: JobCtl, valid: () => boolean) {
+    const epoch = this.epoch, generation = this.switches;
+    const part = await this.readEntries(p, st, policy, ctl, valid, CACHED);
+    return !!part && (await this.commitEntries([part], policy,
+      () => valid() && generation === this.switches && epoch === this.epoch)).length > 0;
   }
 
   /**
@@ -2983,7 +3021,12 @@ export class SizeStore {
       await this.tail;
       const known = await this.getMany([...new Set(targets.flatMap((p) => [p, parentOf(p)]))]);
       if (!valid()) return result;
-      const policy = await this.o.mountPolicy?.();
+      // Read the table on every take. Reuse its parsed indexes only when
+      // refresh confirms byte-for-byte equality with the last snapshot.
+      const policy = this.watchPolicy = this.watchPolicy
+        ? await this.watchPolicy.refresh()
+        : await this.o.mountPolicy?.();
+      if (this.o.mountPolicy && !policy) return result;
       const now = this.stamp = this.nextAt();
       const parents = new Map<string, string[]>();
       const leaves: { row: Row; delta: number[] }[] = [];
@@ -3056,24 +3099,38 @@ export class SizeStore {
         }
       }
       const requested = new Set(targets);
-      for (const [p, children] of [...parents].sort(([a], [b]) => b.length - a.length)) {
-        if (!valid()) break;
-        const r = resolveRead(this.o.root, p);
-        if (r.virtual !== p) continue;
-        const st = await fs.lstat(r.real).catch(() => null);
-        if (!st?.isDirectory()) continue;
-        let ok = false;
-        try {
-          // Keep background parent listings to the same stat budget as
-          // leaves. Larger changes stay dirty for an exact on-demand scan.
-          ok = await this.refreshEntries(p, st, policy, noCtl(), valid, BATCH);
-        } catch (e) {
-          if (this.isFenced(e) || this.isBusy(e)) throw e;
-          continue;
+      // Group by dependency, not path length. Most takes need just one
+      // mount recheck and one fenced transaction for all changed parents.
+      const levels: string[][] = [];
+      const height = new Map<string, number>();
+      for (const p of [...parents.keys()].sort((a, b) => b.length - a.length)) {
+        const level = height.get(p) ?? 0;
+        (levels[level] ??= []).push(p);
+        for (let a = parentOf(p); a; a = parentOf(a)) if (parents.has(a)) {
+          height.set(a, Math.max(height.get(a) ?? 0, level + 1));
+          break;
         }
-        if (!ok) continue;
-        if (requested.has(p)) done.add(p);
-        for (const child of children) done.add(child);
+      }
+      for (const level of levels) {
+        const parts: EntryPatch[] = [];
+        for (const p of level) {
+          if (!valid()) break;
+          try {
+            const r = resolveRead(this.o.root, p);
+            if (r.virtual !== p) continue;
+            const st = await fs.lstat(r.real);
+            if (!st.isDirectory()) continue;
+            const part = await this.readEntries(p, st, policy, noCtl(), valid, BATCH);
+            if (part) parts.push(part);
+          } catch (e) {
+            if (this.isFenced(e) || this.isBusy(e)) throw e;
+            // Only this path stays unconfirmed.
+          }
+        }
+        for (const p of await this.commitEntries(parts, policy, valid)) {
+          if (requested.has(p)) done.add(p);
+          for (const child of parents.get(p)!) done.add(child);
+        }
       }
     } catch (e) {
       if (this.isFenced(e) || this.isBusy(e)) this.failed(e);

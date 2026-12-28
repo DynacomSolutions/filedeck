@@ -18,14 +18,20 @@ export class WatchChurn {
   private hot = new Map<string, Rate>();
   readonly queue = new Map<string, Entry>();
   // Lower bound updated in O(1) on insertion, recomputed when a timer fires.
-  nextAt = Infinity;
+  private nextDue = Infinity;
+  private capAt = Infinity;
+  private batchAfter = 0;
+
+  // Keep the first quiet edit responsive. During sustained changes, share
+  // the next settle interval across paths, without extending any hard cap.
+  get nextAt() { return Math.min(this.capAt, Math.max(this.nextDue, this.batchAfter)); }
   private slowUntil = 0;
   // Keep the exact union while it fits, including deletions. Only an oversized
   // subtree needs a durable invalidation and a walk on its next read.
   private members = 0;
   collapsed = 0;
 
-  constructor(private cap: number, private capacity: number) {}
+  constructor(private cap: number, private capacity: number, private settleMs = 0) {}
 
   get count() { return this.hot.size; }
   get counters() { return this.rates.size; }
@@ -36,7 +42,8 @@ export class WatchChurn {
   }
 
   clear() {
-    this.nextAt = Infinity;
+    this.nextDue = this.capAt = Infinity;
+    this.batchAfter = 0;
     this.members = 0;
     this.queue.clear();
     this.routes.clear();
@@ -87,7 +94,7 @@ export class WatchChurn {
     const old = this.queue.get(p);
     if (old && (!tree || old.tree)) {
       old.due = old.first + window;
-      this.nextAt = Math.min(this.nextAt, old.due);
+      this.nextDue = Math.min(this.nextDue, old.due);
       if (collapsed) old.collapsed = true;
       if (old.tree && path !== undefined) this.include(old, path);
       return;
@@ -111,7 +118,8 @@ export class WatchChurn {
     }
     entry.due = entry.first + window;
     this.queue.set(p, entry);
-    this.nextAt = Math.min(this.nextAt, entry.due, tree && !collapsed ? now + SECOND : Infinity);
+    this.capAt = Math.min(this.capAt, entry.first + this.cap);
+    this.nextDue = Math.min(this.nextDue, entry.due, tree && !collapsed ? now + SECOND : Infinity);
   }
 
   private heaviestRoot(exclude: string): string {
@@ -245,8 +253,11 @@ export class WatchChurn {
   }
 
   take(now: number, force = false, batchCold = false) {
-    // The first cold deadline opens one batch for the other cold paths
-    // already waiting. Never delay a quiet edit or pull a busy path forward.
+    // A recovery wake can come before the next batch. A backwards clock
+    // or a forced sync must still drain queued changes.
+    if (batchCold && !force && now < this.nextAt && now >= this.batchAfter - this.settleMs && now < this.batchAfter)
+      return { trees: [], paths: [] };
+    // Collect cold siblings together. Busy paths retain their own deadlines.
     const cold = Math.min(this.cap, WINDOWS[0]!);
     let collectCold = false;
     if (batchCold && !force && now >= this.nextAt) {
@@ -258,7 +269,7 @@ export class WatchChurn {
       }
     }
     const trees: string[] = [], paths: string[] = [];
-    this.nextAt = Infinity;
+    this.nextDue = this.capAt = Infinity;
     for (const [p, r] of this.hot) if (now < r.last || now - r.last >= SECOND) this.hot.delete(p);
     for (const [p, e] of this.queue) {
       // After a quiet second the storm has passed. Publish its final state
@@ -267,7 +278,8 @@ export class WatchChurn {
       const hot = e.tree && !e.collapsed ? this.hot.get(p) : undefined;
       if (!force && now >= e.first && now < e.due && (!e.tree || e.collapsed || hot)
           && !(collectCold && !e.tree && e.due - e.first === cold)) {
-        this.nextAt = Math.min(this.nextAt, e.due, hot ? hot.last + SECOND : Infinity);
+        this.capAt = Math.min(this.capAt, e.first + this.cap);
+        this.nextDue = Math.min(this.nextDue, e.due, hot ? hot.last + SECOND : Infinity);
         continue;
       }
       this.queue.delete(p);
@@ -276,6 +288,8 @@ export class WatchChurn {
         for (const member of e.members) paths.push(member);
       } else (e.tree ? trees : paths).push(p);
     }
+    if (force) this.batchAfter = 0;
+    else if (batchCold && (trees.length || paths.length)) this.batchAfter = now + this.settleMs;
     return { trees, paths };
   }
 }

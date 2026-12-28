@@ -5,8 +5,8 @@
 #undef main
 
 int main(int argc, char **argv) {
-	if (argc != 3) return 2;
-	int seconds = atoi(argv[2]);
+	if (argc != 4) return 2;
+	int seconds = atoi(argv[2]), rate = atoi(argv[3]);
 	struct mnt mount = { .target = argv[1], .tlen = strlen(argv[1]), .root = "/", .rlen = 1 };
 	fss[0].m = &mount;
 	fss[0].nm = nfs = 1;
@@ -35,17 +35,17 @@ int main(int argc, char **argv) {
 	char command[32];
 	if (!fgets(command, sizeof command, stdin)) return 1;
 	long long start = now_ms();
-	/* 95 events every 5 ms. A coprime stride interleaves the five
+	/* Up to 95 events every 5 ms. A coprime stride interleaves the five
 	 * measured frequencies. Vary names so native throttling cannot
 	 * reduce the requested rate. Touch 25 cold and two wide paths/s. */
 	for (int batch = 0; batch < seconds * 200; batch++) {
-		for (int j = 0; j < 95; j++) {
-			int n = batch * 95 + j, k = n * 7919LL % 19000;
+		for (int n = batch * (long long)rate / 200; n < (batch + 1) * (long long)rate / 200; n++) {
+			int k = n * 7919LL % 19000;
 			ev->mask = k < 5710 ? FAN_CLOSE_WRITE : k < 11314 ? FAN_DELETE :
 				k < 14540 ? FAN_CREATE : k < 17587 ? FAN_MODIFY : FAN_ATTRIB;
-			uint64_t i = n % 64;
-			if (n % 760 == 0) i = 64 + (n / 760) % 80;
-			else if (n % 9500 == 1) i = 144 + (n / 9500) % 2;
+			uint64_t i = rate == 100 ? 0 : n % 64;
+			if (n % (rate / 25) == 0) i = 64 + (n / (rate / 25)) % 80;
+			else if (n % (rate / 2) == 1) i = 144 + (n / (rate / 2)) % 2;
 			memcpy(fh->f_handle, &i, 8);
 			int len = sprintf(name, "intermediate-output-%08d.o", n);
 			ev->event_len = (unsigned)(name + len + 1 - (char *)ev);

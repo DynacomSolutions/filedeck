@@ -144,9 +144,10 @@ export function mapPath(root: string, hostPath: string): string | null {
   else return null;
   // All reserved names start with a dot. Only materialise candidate
   // components, including a final component without a trailing slash.
-  for (let i = v.indexOf("/."); i >= 0; i = v.indexOf("/.", i + 2)) {
-    const end = v.indexOf("/", i + 1);
-    if (isReservedName(v.slice(i + 1, end < 0 ? undefined : end))) return null;
+  for (let i = v.indexOf("."); i >= 0; i = v.indexOf(".", i + 1)) {
+    if (v.charCodeAt(i - 1) !== 47) continue;
+    const end = v.indexOf("/", i);
+    if (isReservedName(v.slice(i, end < 0 ? undefined : end))) return null;
   }
   return v;
 }
@@ -240,7 +241,7 @@ export class FanWatch {
     this.modifyMs = o.modifyMs ?? 30_000;
     this.commitMs = Math.max(0, o.commitMs ?? 0);
     this.dirtyMax = Math.max(16, o.dirtyMax ?? 2000);
-    this.churn = new WatchChurn(this.commitMs, this.dirtyMax);
+    this.churn = new WatchChurn(this.commitMs, this.dirtyMax, this.settleMs);
     this.excluded = sizeExcluder(o.exclude ?? []); // already memoised
   }
 
