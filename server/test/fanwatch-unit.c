@@ -143,6 +143,9 @@ int main(int argc, char **argv) {
 			addm("/m/b", "/x/b");
 			addm("/m/c", "/x/c");
 		}
+	} else if (!strcmp(sc, "dir-rename-gone")) {
+		addm("/m/a", "/x/a");
+		addm("/m/b", "/x/b");
 	} else addm("/", "/");
 	prime(dir);
 	uint64_t all = FAN_CREATE | FAN_DELETE | FAN_ATTRIB | FAN_MODIFY | FAN_CLOSE_WRITE;
@@ -211,6 +214,25 @@ int main(int argc, char **argv) {
 		feed(FAN_CREATE, 1, &r_same);           /* fs0: must miss */
 		feed_fs(fsid2, FAN_CREATE, 1, &r_other); /* fs1: must hit */
 		stats_emit();
+	} else if (!strcmp(sc, "dir-rename-gone")) {
+		/* Permanently deleted handles (GONE / ESTALE) survive per-FS directory renames,
+		 * while outside-mount negative entries (NOT_HERE) are re-checked after a dir rename. */
+		prime("/x/a");
+		struct R rgone = {FAN_EVENT_INFO_TYPE_DFID_NAME, "a", 8, 8, 0, 2};
+		struct R routs = {FAN_EVENT_INFO_TYPE_DFID_NAME, "b", 8, 8, 0, 3};
+		feed(FAN_CREATE, 1, &rgone); /* miss -> 1 open (ESTALE), cached GONE */
+		feed(FAN_CREATE, 1, &routs); /* miss -> 2 opens (outside binds), cached NOT_HERE */
+		struct R mv[2] = {
+			{FAN_EVENT_INFO_TYPE_OLD_DFID_NAME, "moved", 8, 8, 0, 0},
+			{FAN_EVENT_INFO_TYPE_NEW_DFID_NAME, "dest", 8, 8, 0, 0},
+		};
+		feed(FAN_RENAME | FAN_ONDIR, 2, mv); /* clears fs0 cache_gen */
+		feed(FAN_CREATE, 1, &rgone); /* must hit GONE (0 new opens) */
+		feed(FAN_CREATE, 1, &routs); /* must miss NOT_HERE (2 new opens) */
+		stats_emit();
+		out_flush();
+		printf("calls=%llu\n", fake_opens);
+		return 0;
 	} else if (!strcmp(sc, "rename-held")) {
 		ev1(FAN_MODIFY, "a"); /* reported */
 		ev1(FAN_MODIFY, "a"); /* held back: inside the second */

@@ -173,3 +173,10 @@ test("directory rename invalidates only the affected filesystem and keeps other 
   assert.deepEqual(lines.slice(0, -1), ["R d /work/dest\t/work/moved", "C f /data/keep/ok"]);
   assert.match(lines.at(-1)!, /hits=3 misses=1 .*unresolved=1 emitted=2/);
 });
+
+test("directory rename keeps permanently deleted (GONE) negative entries cached while clearing outside-mount entries", { skip }, () => {
+  const r = neg("dir-rename-gone");
+  assert.equal(r.unresolved, 4);
+  assert.equal(r.opens, 5, "1 open for GONE + 2 opens for NOT_HERE before rename, 0 for GONE + 2 for NOT_HERE after rename");
+  assert.equal(r.calls, 5);
+});
