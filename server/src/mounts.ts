@@ -341,10 +341,12 @@ export interface FillMountPolicy {
 
 /** A mount snapshot for automatic scans. The table includes excluded mounts so a walk can avoid them before I/O. */
 export async function fillMountPolicy(root: string, procMounts: string, kubeletPodsDir: string): Promise<FillMountPolicy> {
-  return policyFromTable(root, procMounts, kubeletPodsDir, await readMountInfoText(root, procMounts));
+  const raw = await readMountInfoBuf(root, procMounts);
+  return policyFromTable(root, procMounts, kubeletPodsDir, raw);
 }
 
-async function policyFromTable(root: string, procMounts: string, kubeletPodsDir: string, text: string): Promise<FillMountPolicy> {
+async function policyFromTable(root: string, procMounts: string, kubeletPodsDir: string, raw: Buffer): Promise<FillMountPolicy> {
+  const text = raw.length ? raw.toString("utf8") : "";
   const info = parseMountInfo(text);
   const mounts = info.size ? [...info.values()] : await mountTableForFill(root, procMounts);
   const table = new Map<string, FillMount>();
@@ -354,14 +356,17 @@ async function policyFromTable(root: string, procMounts: string, kubeletPodsDir:
   const pods = kubeletPodsDir.replace(/\/+$/, "");
   const runtime = (p: string) => isRuntime(p, pods) || !!runtimeParent(p, pods);
   const pathsOutsideRuntime = new Set<string>();
+  const runtimeInfoMounts = new Set<FillMount>();
   for (const m of info.values()) {
-    if (!runtime(m.mountpoint)) pathsOutsideRuntime.add(m.dev);
+    if (runtime(m.mountpoint)) runtimeInfoMounts.add(m);
+    else pathsOutsideRuntime.add(m.dev);
   }
   const localStorage = (m: FillMount) => !PSEUDO.has(m.fstype) && !networkKind(m.fstype)
     && m.fstype !== "tmpfs" && m.fstype !== "shm" && isStorage(m);
   const allowed = (m: FillMount) => {
     if (!localStorage(m) || SYSTEM_VOLUMES.some((p) => under(m.mountpoint, p))) return false;
-    if (runtime(m.mountpoint)) return m.fsroot === "/" && !!m.dev && !pathsOutsideRuntime.has(m.dev);
+    const isRt = info.size ? runtimeInfoMounts.has(m) : runtime(m.mountpoint);
+    if (isRt) return m.fsroot === "/" && !!m.dev && !pathsOutsideRuntime.has(m.dev);
     return !HIDDEN_PREFIXES.some((p) => under(m.mountpoint, p));
   };
   const eligibleMounts = new Set<FillMount>();
@@ -445,10 +450,10 @@ async function policyFromTable(root: string, procMounts: string, kubeletPodsDir:
     excludedMount,
     points,
     refresh: async (): Promise<FillMountPolicy | undefined> => {
-      // Always read mountinfo again. An identical table needs no new policy or
-      // alias map. A mounts-only fallback still has to read the other file.
-      const next = await readMountInfoText(root, procMounts);
-      if (info.size && text === next) return policy;
+      // Always read mountinfo again. Compare raw bytes before UTF-8 decoding
+      // so unchanged tables avoid allocating and scanning a multi-MB string.
+      const next = await readMountInfoBuf(root, procMounts);
+      if (info.size && raw.length && raw.equals(next)) return policy;
       const current = await policyFromTable(root, procMounts, kubeletPodsDir, next);
       return current.points.size ? current : undefined;
     },
@@ -493,20 +498,26 @@ export function mountDevice(dev: bigint): string {
   return `${((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn)}:${(dev & 0xffn) | ((dev >> 12n) & 0xffffff00n)}`;
 }
 
+/** Read raw mountinfo bytes beside the mount table (falls back to rebased process mountinfo when host table is unavailable). */
+async function readMountInfoBuf(root: string, procMounts: string): Promise<Buffer> {
+  const info = procMounts.endsWith("/mounts") ? procMounts.slice(0, -"mounts".length) + "mountinfo" : "";
+  if (!info) return Buffer.alloc(0);
+  try {
+    return await fs.readFile(info);
+  } catch {
+    if (root === "/" || procMounts !== `${root}/proc/1/mounts`) return Buffer.alloc(0);
+  }
+  try {
+    return Buffer.from(rebaseMountInfo(await fs.readFile(`${root}/proc/self/mountinfo`, "utf8"), root), "utf8");
+  } catch {
+    return Buffer.alloc(0);
+  }
+}
+
 /** Read mountinfo beside the mount table. Rebase the process namespace when the host table is unavailable. */
 async function readMountInfoText(root: string, procMounts: string): Promise<string> {
-  const info = procMounts.endsWith("/mounts") ? procMounts.slice(0, -"mounts".length) + "mountinfo" : "";
-  if (!info) return "";
-  try {
-    return await fs.readFile(info, "utf8");
-  } catch {
-    if (root === "/" || procMounts !== `${root}/proc/1/mounts`) return "";
-  }
-  try {
-    return rebaseMountInfo(await fs.readFile(`${root}/proc/self/mountinfo`, "utf8"), root);
-  } catch {
-    return "";
-  }
+  const raw = await readMountInfoBuf(root, procMounts);
+  return raw.length ? raw.toString("utf8") : "";
 }
 
 /** Fields 4 (root) and 5 (mount point) of one /proc/<pid>/mountinfo line, unescaped. */
@@ -753,7 +764,18 @@ export async function readWatchMountSnapshot(
   const identities = new Map<string, string>();
   let excluded = 0;
   if (infoText) {
-    const visible = new Map<string, MountInfo>();
+    type DeferredMountInfo = {
+      mountpoint: string;
+      fstype: string;
+      lineStart: number;
+      s1: number;
+      s2: number;
+      s3: number;
+      s4: number;
+      a1: number;
+      a2: number;
+    };
+    const visible = new Map<string, DeferredMountInfo | null>();
     const len = infoText.length;
     for (let start = 0; start < len; ) {
       let end = infoText.indexOf("\n", start);
@@ -775,27 +797,34 @@ export async function readWatchMountSnapshot(
             if (a2 > a1 + 1) {
               const mountpoint = unescapeMount(infoText.slice(s4 + 1, s5));
               const fstype = infoText.slice(afterStart, a1);
-              if (isExcludedEntry(mountpoint, fstype, kubeletDir)) excluded++;
-              visible.set(mountpoint, {
-                device: unescapeMount(infoText.slice(a1 + 1, a2)),
-                mountpoint,
-                fstype,
-                id: infoText.slice(start, s1),
-                dev: infoText.slice(s2 + 1, s3),
-                fsroot: unescapeMount(infoText.slice(s3 + 1, s4)),
-              });
+              if (isExcludedEntry(mountpoint, fstype, kubeletDir)) {
+                excluded++;
+                // Preserve stacked mount shadowing: an excluded mount over a visible one hides the earlier entry.
+                if (visible.has(mountpoint)) visible.set(mountpoint, null);
+              } else if ((fstype === "tmpfs" || fstype === "shm") && !mountpoint.startsWith("/tmp") && mountpoint !== "/dev/shm") {
+                if (visible.has(mountpoint)) visible.set(mountpoint, null);
+              } else {
+                visible.set(mountpoint, { mountpoint, fstype, lineStart: start, s1, s2, s3, s4, a1, a2 });
+              }
             }
           }
         }
       }
       start = end + 1;
     }
-    for (const m of visible.values()) {
-      if (normallyVisible(m, kubeletDir)) {
-        rawVisible.push(m);
-        roots.set(m.mountpoint, m.fsroot);
-        identities.set(m.mountpoint, `${m.id}\0${m.dev}`);
-      }
+    for (const d of visible.values()) {
+      if (!d) continue;
+      const m: MountInfo = {
+        device: unescapeMount(infoText.slice(d.a1 + 1, d.a2)),
+        mountpoint: d.mountpoint,
+        fstype: d.fstype,
+        id: infoText.slice(d.lineStart, d.s1),
+        dev: infoText.slice(d.s2 + 1, d.s3),
+        fsroot: unescapeMount(infoText.slice(d.s3 + 1, d.s4)),
+      };
+      rawVisible.push(m);
+      roots.set(m.mountpoint, m.fsroot);
+      identities.set(m.mountpoint, `${m.id}\0${m.dev}`);
     }
   } else {
     const tableText = await readMountTable(root, procMounts);

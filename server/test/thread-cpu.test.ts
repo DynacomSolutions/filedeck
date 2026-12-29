@@ -18,6 +18,14 @@ test("thread CPU is summed by thread name from /proc/<pid>/task/<tid>/stat", () 
     assert.equal(m.get("libuv"), 2.5);
     assert.equal(m.get("other"), 0.1);
     assert.deepEqual(threadCpuSeconds(path.join(dir, "missing")).size, 0);
+    // Node worker_threads share comm="node" on Linux; distinguish them from main by tid !== mainTid.
+    fs.mkdirSync(path.join(dir, "10"));
+    fs.writeFileSync(path.join(dir, "10", "stat"), stat("node", 300, 0));
+    fs.mkdirSync(path.join(dir, "11"));
+    fs.writeFileSync(path.join(dir, "11", "stat"), stat("node", 150, 50));
+    const split = threadCpuSeconds(dir, 100, 10);
+    assert.equal(split.get("main"), 5.5);
+    assert.equal(split.get("other"), 2.1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
