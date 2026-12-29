@@ -23,36 +23,23 @@ interface ParentSlot {
   count: number;
 }
 
-/** Check whether an ASCII buffer contains any byte < 0x20 other than LF (0x0a) or TAB (0x09), scanning 4 bytes per iteration. */
+/** Check whether an ASCII buffer contains any byte < 0x20 other than LF (0x0a) or TAB (0x09), scanning 4 bytes per iteration with zero allocations. */
 function hasCtrlExceptLfTab(buf: Buffer): boolean {
   const len = buf.length;
   let i = 0;
-  const mis = buf.byteOffset & 3;
-  if (mis) {
-    const head = Math.min(len, 4 - mis);
-    for (; i < head; i++) {
-      const c = buf[i]!;
+  const end4 = len - 3;
+  for (; i < end4; i += 4) {
+    const w = buf.readUInt32LE(i);
+    if (((w - 0x20202020) & ~w & 0x80808080) !== 0) {
+      let c = buf[i]!;
+      if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
+      c = buf[i + 1]!;
+      if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
+      c = buf[i + 2]!;
+      if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
+      c = buf[i + 3]!;
       if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
     }
-  }
-  const n32 = (len - i) >>> 2;
-  if (n32 > 0) {
-    const u32 = new Uint32Array(buf.buffer, buf.byteOffset + i, n32);
-    for (let j = 0; j < n32; j++) {
-      const w = u32[j]!;
-      if (((w - 0x20202020) & ~w & 0x80808080) !== 0) {
-        const b = i + (j << 2);
-        let c = buf[b]!;
-        if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
-        c = buf[b + 1]!;
-        if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
-        c = buf[b + 2]!;
-        if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
-        c = buf[b + 3]!;
-        if (c < 0x20 && c !== 0x0a && c !== 0x09) return true;
-      }
-    }
-    i += n32 << 2;
   }
   for (; i < len; i++) {
     const c = buf[i]!;
@@ -430,6 +417,7 @@ export class FanWatch {
           ? (ignore.nextCandidate ? ignore.nextCandidate(chunk, 0) : (ignore.hasCandidate && !ignore.hasCandidate(chunk) ? -1 : -2))
           : -1;
         const gen = ++this.chunkGen;
+        let lastSlot: ParentSlot | undefined;
         let start = 0;
         let i: number;
         while ((i = chunk.indexOf(0x0a, start)) >= 0) {
@@ -454,14 +442,14 @@ export class FanWatch {
                 if (nextTab >= 0) {
                   if (nextTab < pStart) nextTab = chunk.indexOf(0x09, pStart);
                   if (nextTab >= 0 && nextTab < i) {
-                    if (this.dirtySlots.length || this.chunkTouches.size) this.flushChunkTouches(now);
+                    if (this.dirtySlots.length || this.chunkTouches.size) { this.flushChunkTouches(now); lastSlot = undefined; }
                     this.line(chunk.toString("utf8", start, i));
                     start = i + 1;
                     continue;
                   }
                 }
               } else if (!isCleanAsciiSlice(chunk, pStart, i)) {
-                if (this.dirtySlots.length || this.chunkTouches.size) this.flushChunkTouches(now);
+                if (this.dirtySlots.length || this.chunkTouches.size) { this.flushChunkTouches(now); lastSlot = undefined; }
                 this.line(chunk.toString("utf8", start, i));
                 start = i + 1;
                 continue;
@@ -515,24 +503,30 @@ export class FanWatch {
                 const parEnd = lastSlash <= vpStart ? vpStart + 1 : lastSlash;
                 if (!hasExclude && !this.parked.size && (!dir || kc === 77)) {
                   const parLen = parEnd - vpStart;
-                  const idx = hashBufSlice(vpBuf, vpStart, parEnd) & PARENT_CACHE_MASK;
-                  const slot = this.parentCache[idx];
-                  if (slot && slot.bytes.length === parLen && bufMatchAt(vpBuf, vpStart, slot.bytes)) {
-                    if (slot.gen === gen) slot.count++;
-                    else {
-                      slot.gen = gen;
-                      slot.count = 1;
-                      this.dirtySlots.push(slot);
-                    }
+                  if (lastSlot && lastSlot.bytes.length === parLen && vpBuf[parEnd - 1] === lastSlot.bytes[parLen - 1] && bufMatchAt(vpBuf, vpStart, lastSlot.bytes)) {
+                    lastSlot.count++;
                   } else {
-                    if (slot && slot.gen === gen) {
-                      this.chunkTouches.set(slot.str, (this.chunkTouches.get(slot.str) ?? 0) + slot.count);
-                      slot.gen = 0;
+                    const idx = hashBufSlice(vpBuf, vpStart, parEnd) & PARENT_CACHE_MASK;
+                    const slot = this.parentCache[idx];
+                    if (slot && slot.bytes.length === parLen && bufMatchAt(vpBuf, vpStart, slot.bytes)) {
+                      if (slot.gen === gen) slot.count++;
+                      else {
+                        slot.gen = gen;
+                        slot.count = 1;
+                        this.dirtySlots.push(slot);
+                      }
+                      lastSlot = slot;
+                    } else {
+                      if (slot && slot.gen === gen) {
+                        this.chunkTouches.set(slot.str, (this.chunkTouches.get(slot.str) ?? 0) + slot.count);
+                        slot.gen = 0;
+                      }
+                      const bytes = Buffer.from(vpBuf.subarray(vpStart, parEnd));
+                      const fresh: ParentSlot = { bytes, str: bytes.toString("latin1"), gen, count: 1 };
+                      this.parentCache[idx] = fresh;
+                      this.dirtySlots.push(fresh);
+                      lastSlot = fresh;
                     }
-                    const bytes = Buffer.from(vpBuf.subarray(vpStart, parEnd));
-                    const fresh: ParentSlot = { bytes, str: bytes.toString("latin1"), gen, count: 1 };
-                    this.parentCache[idx] = fresh;
-                    this.dirtySlots.push(fresh);
                   }
                 } else {
                   const parent = parEnd === vpStart + 1 ? "/" : vpBuf.toString("latin1", vpStart, parEnd);
@@ -558,7 +552,7 @@ export class FanWatch {
               continue;
             }
           }
-          if ((chunk[start] === 0x21 || chunk[start] === 0x23) && (this.dirtySlots.length || this.chunkTouches.size)) this.flushChunkTouches(now);
+          if ((chunk[start] === 0x21 || chunk[start] === 0x23) && (this.dirtySlots.length || this.chunkTouches.size)) { this.flushChunkTouches(now); lastSlot = undefined; }
           this.line(chunk.toString("utf8", start, i));
           start = i + 1;
         }
@@ -602,7 +596,8 @@ export class FanWatch {
 
   /**
    * What the helper's view depends on: each mount, its filesystem, the folder of it that the mount shows (mountinfo "root"),
-   * and its mountinfo identity (`id` + `dev`) so a fast unmount+remount at the same path cannot be missed.
+   * and its mountinfo identity (`id` + `dev`). Kernel mount IDs can theoretically recycle after rapid unmount+remount, though
+   * pairing `id` with `dev`, `device`, `fstype`, and `fsroot` catches normal remounts at the same path.
    */
   private entriesFromRoots(mounts: Mount[], roots: Map<string, string>, identities?: Map<string, string>): Map<string, string> {
     const out = new Map<string, string>();

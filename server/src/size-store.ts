@@ -316,10 +316,14 @@ const sleepMs = (ms: number, signal?: AbortSignal) => new Promise<void>((r) => {
 const AHEAD = 32;
 const AHEAD_QUEUE = 256;
 const AHEAD_NAMES = 64;
-/** taken at load: read-ahead listings are not the walk's own reads (tests count those on `fs.readdir`) */
+/** taken at load: read-ahead and watcher listings are not the walk's own reads (tests count those on `fs.readdir`) */
 const openAhead = fs.opendir;
+const readdirAhead = fs.readdir;
 /** The first `n` names of a folder, never its whole listing (a folder can hold millions of names). */
-async function firstNames(real: string, n: number): Promise<string[]> {
+async function firstNames(real: string, n: number, dirSize = 0, streamAbove = STREAM_ABOVE): Promise<string[]> {
+  if (dirSize > 0 && dirSize <= Math.min(8_192, streamAbove)) {
+    return readdirAhead(real);
+  }
   const dir = await openAhead(real, { bufferSize: n });
   const out: string[] = [];
   try {
@@ -2474,8 +2478,9 @@ export class SizeStore {
       let src: { next(): Promise<string | null>; close(): Promise<void> };
       try {
         // a folder whose own size says it is small is read at once (one call instead of open, read, read, close); only big ones are streamed
-        // shortcut: a size of 0 (CIFS, FUSE) says nothing and is streamed; overlayfs reports the upper layer's size, so a merged folder can be bigger than it looks
-        if (!mode.automatic && s.size > 0 && s.size <= (this.o.streamAbove ?? STREAM_ABOVE)) {
+        // shortcut: a size of 0 (CIFS, FUSE) says nothing and is streamed; overlayfs reports the upper layer's size, so automatic walks cap at 32 KiB
+        const readdirCap = mode.automatic ? Math.min(32_768, this.o.streamAbove ?? STREAM_ABOVE) : (this.o.streamAbove ?? STREAM_ABOVE);
+        if (s.size > 0 && s.size <= readdirCap) {
           const names = (await fs.readdir(t.real)) as string[];
           let i = 0;
           src = { next: async () => names[i++] ?? null, close: async () => undefined };
@@ -2903,7 +2908,7 @@ export class SizeStore {
       const real = resolveRead(this.o.root, v);
       if (real.virtual !== v) return false;
       const limit = parent ? budget : limitOwn;
-      const names = await firstNames(real.real, limit + 1);
+      const names = await firstNames(real.real, limit + 1, s.size, this.o.streamAbove ?? STREAM_ABOVE);
       if (names.length > limit) return false;
       if (parent) budget -= names.length;
       const node: Node = { path: v, parent: parentOf(v), ino: Number(s.ino), dev: Number(s.dev), mtime_ms: s.mtimeMs,
@@ -2913,7 +2918,8 @@ export class SizeStore {
       if (!kids || kids.length > CACHED) return false;
       const prior = new Map(kids.map(r => [String(r.path), this.toRow(r)]));
       const isMountPoint = (key: string) => !!policy?.points.has(key);
-      const isAutoBoundary = (key: string) => !!policy && !policy.points.has(key) && policy.eligible(v) && policy.boundary(key);
+      const vEligible = !!policy && policy.eligible(v);
+      const isAutoBoundary = (key: string) => vEligible && !policy!.points.has(key) && policy!.boundary(key);
       const recordMount = (key: string, dev: number) => {
         node.own.dirs++;
         node.own.mounts++;
@@ -3039,12 +3045,12 @@ export class SizeStore {
       await this.tail;
       const known = await this.getMany([...new Set(targets.flatMap((p) => [p, parentOf(p)]))]);
       if (!valid()) return result;
-      // Read the table on every take. Reuse its parsed indexes only when
-      // refresh confirms byte-for-byte equality with the last snapshot.
-      const policy = this.watchPolicy = this.watchPolicy
-        ? await this.watchPolicy.refresh()
-        : await this.o.mountPolicy?.();
-      if (this.o.mountPolicy && !policy) return result;
+      // Read the table when any target or parent is tracked in SQLite (policy is only
+      // consulted for tracked entries). Reuse parsed indexes when raw bytes are unchanged.
+      const policy = known.size
+        ? (this.watchPolicy = this.watchPolicy ? await this.watchPolicy.refresh() : await this.o.mountPolicy?.())
+        : this.watchPolicy;
+      if (known.size && this.o.mountPolicy && !policy) return result;
       const now = this.stamp = this.nextAt();
       const parents = new Map<string, string[]>();
       const leaves: { row: Row; delta: number[] }[] = [];
@@ -3084,7 +3090,7 @@ export class SizeStore {
             || before.tot.mounts || before.tot.errors || before.dev !== Number(st.dev)
             || before.ino !== Number(st.ino) || st.size <= 0 || st.size > (this.o.streamAbove ?? STREAM_ABOVE)) return;
         // Bound work per slot. Large or ambiguous changes stay dirty for a scan.
-        const names = await firstNames(r.real, BATCH + 1);
+        const names = await firstNames(r.real, BATCH + 1, st.size, this.o.streamAbove ?? STREAM_ABOVE);
         if (names.length > BATCH) return;
         const own = zero();
         for (const name of names) {
@@ -3595,7 +3601,13 @@ export class SizeStore {
       return undefined;
     }
     await this.tail;
-    const applied = await this.refreshEntries(v, st, await this.o.mountPolicy?.(), ctl, () => !this.stopping).catch(() => false);
+    const policy = this.watchPolicy ? await this.watchPolicy.refresh() : await this.o.mountPolicy?.();
+    if (this.o.mountPolicy && !policy) {
+      this.markStale(v);
+      return undefined;
+    }
+    if (policy) this.watchPolicy = policy;
+    const applied = await this.refreshEntries(v, st, policy, ctl, () => !this.stopping).catch(() => false);
     if (!applied) this.markStale(v);
     return undefined;
   }
