@@ -55,7 +55,7 @@ type Staged = NewEvent & { time: number; labels?: Record<string, string>; fromLa
 
 /** Seen again after the previous writer's last event: the overlap that makes a hand-over lose nothing (a repeat is allowed, a gap is not). */
 const ADOPT_SLACK_MS = 2000;
-const SUB_PACK_CHUNK = 16384;
+const SUB_PACK_CHUNK = 65536;
 
 export class Subscriber {
   private qBuf: Buffer[] = [];
@@ -63,6 +63,7 @@ export class Subscriber {
   private qLen: number[] = [];
   private qSeq: number[] = [];
   private qBytes = 0;
+  private qCount = 0;
   private packBuf: Buffer | null = null;
   private packOff = 0;
   private waiter: (() => void) | null = null;
@@ -107,7 +108,7 @@ export class Subscriber {
     this.acceptSlice(seq, line, 0, line.length);
   }
 
-  /** Zero-allocation hot-path offer for raw buffer entry events: queues `(stageBuf, lineStart, lineLen)` without slicing when unshared, or reuses `sharedLine` across multiple subscribers. */
+  /** Zero-allocation hot-path offer for raw buffer entry events: packs oversized slabs into bounded per-subscriber chunks when unshared, or shares one detached slice across multiple subscribers. */
   offerEntryBuf(
     seq: number,
     kindBit: number,
@@ -119,8 +120,8 @@ export class Subscriber {
     stageBuf: Buffer,
     lineStart: number,
     lineLen: number,
-    share: boolean,
-    sharedLine: Buffer | null,
+    share = false,
+    sharedLine: Buffer | null = null,
   ): Buffer | null {
     if (this.state === "closed" || this.state === "closing") return sharedLine;
     if (this.catchUp) return sharedLine;
@@ -146,7 +147,15 @@ export class Subscriber {
   }
 
   /** Zero-allocation hot-path offer when `Matchable` is already populated (string `commitEntry`). */
-  offerStageMatch(seq: number, m: Matchable, stageBuf: Buffer, lineStart: number, lineLen: number, share: boolean, sharedLine: Buffer | null): Buffer | null {
+  offerStageMatch(
+    seq: number,
+    m: Matchable,
+    stageBuf: Buffer,
+    lineStart: number,
+    lineLen: number,
+    share = false,
+    sharedLine: Buffer | null = null,
+  ): Buffer | null {
     if (this.state === "closed" || this.state === "closing") return sharedLine;
     if (this.catchUp) return sharedLine;
     if (!this.filter.match(m)) {
@@ -171,12 +180,12 @@ export class Subscriber {
   }
 
   private acceptSlice(seq: number, buf: Buffer, off: number, len: number): void {
-    // Detach views into oversized staging slabs (e.g. 1 MiB journal buffers)
-    // whenever a line is retained without an immediate draining waiter, so a
-    // stalled or narrowly filtered subscriber cannot pin hundreds of MiB.
-    // Pack detached lines into a bounded 16 KiB tail chunk so live bursts avoid
-    // per-event unpooled allocations and keep nextChunk() on its zero-copy path.
-    if (buf.buffer.byteLength > SUB_PACK_CHUNK && buf.buffer.byteLength > len && (this.state === "replay" || this.qBuf.length > 0 || !this.waiter)) {
+    // Always detach views into oversized staging slabs (e.g. 1 MiB journal buffers)
+    // into a bounded 64 KiB tail chunk so a subscriber can never pin large slabs
+    // AND every event in a live burst lands contiguously in packBuf (coalescing
+    // into one queue entry for zero-copy nextChunk() instead of splitting Event 1
+    // from Events 2..N and triggering a second full-burst copy).
+    if (buf.buffer.byteLength > SUB_PACK_CHUNK && buf.buffer.byteLength > len) {
       if (len <= SUB_PACK_CHUNK) {
         if (!this.packBuf || this.packOff + len > this.packBuf.length) {
           this.packBuf = Buffer.allocUnsafeSlow(SUB_PACK_CHUNK);
@@ -221,12 +230,22 @@ export class Subscriber {
   }
 
   private enqueueSlice(buf: Buffer, off: number, len: number, seq: number) {
+    const last = this.qBuf.length - 1;
+    if (seq > 0 && last >= 0 && this.qSeq[last]! > 0 && this.qBuf[last] === buf && this.qOff[last]! + this.qLen[last]! === off) {
+      this.qLen[last]! += len;
+      if (seq > this.qSeq[last]!) this.qSeq[last] = seq;
+      this.qBytes += len;
+      this.qCount++;
+      if (this.waiter) this.wake();
+      return;
+    }
     this.qBuf.push(buf);
     this.qOff.push(off);
     this.qLen.push(len);
     this.qSeq.push(seq);
     this.qBytes += len;
-    this.wake();
+    this.qCount++;
+    if (this.waiter) this.wake();
   }
 
   private wake() {
@@ -244,6 +263,7 @@ export class Subscriber {
     this.qLen = [line.length];
     this.qSeq = [0];
     this.qBytes = line.length;
+    this.qCount = 1;
     this.liveBufs = [];
     this.liveOffs = [];
     this.liveLens = [];
@@ -344,6 +364,7 @@ export class Subscriber {
         this.qLen.splice(at, 1);
         this.qSeq.splice(at, 1);
         this.qBytes -= ready!.length;
+        this.qCount--;
       }
       this.queueReset(e.why, this.bus.cursorOf(this.delivered));
       if (ready) this.queueReady(head);
@@ -400,26 +421,50 @@ export class Subscriber {
         const offs = this.qOff;
         const lens = this.qLen;
         const seqs = this.qSeq;
+        const count = this.qCount;
         this.qBuf = [];
         this.qOff = [];
         this.qLen = [];
         this.qSeq = [];
         this.qBytes = 0;
+        this.qCount = 0;
         if (this.pendingReset && bufs.includes(this.pendingReset.line)) {
           this.delivered = this.pendingReset.head;
           this.pendingReset = undefined;
         }
         const n = bufs.length;
-        const out = new Array<Buffer>(n);
-        for (let i = 0; i < n; i++) {
-          const s = seqs[i]!;
-          if (s > this.delivered) this.delivered = s;
-          const b = bufs[i]!;
-          const o = offs[i]!;
-          const l = lens[i]!;
-          out[i] = o === 0 && l === b.length ? b : b.subarray(o, o + l);
+        let out: Buffer[];
+        if (count === n) {
+          out = new Array<Buffer>(n);
+          for (let i = 0; i < n; i++) {
+            const s = seqs[i]!;
+            if (s > this.delivered) this.delivered = s;
+            const b = bufs[i]!;
+            const o = offs[i]!;
+            const l = lens[i]!;
+            out[i] = o === 0 && l === b.length ? b : b.subarray(o, o + l);
+          }
+        } else {
+          out = [];
+          for (let i = 0; i < n; i++) {
+            const s = seqs[i]!;
+            if (s > this.delivered) this.delivered = s;
+            const b = bufs[i]!;
+            const o = offs[i]!;
+            const end = o + lens[i]!;
+            if (s === 0) {
+              out.push(o === 0 && end === b.length ? b : b.subarray(o, end));
+            } else {
+              for (let p = o; p < end; ) {
+                const nl = b.indexOf(0x0a, p);
+                const lineEnd = nl < 0 || nl >= end ? end : nl + 1;
+                out.push(b.subarray(p, lineEnd));
+                p = lineEnd;
+              }
+            }
+          }
         }
-        this.sent += n;
+        this.sent += count;
         this.room?.();
         return out;
       }
@@ -437,11 +482,13 @@ export class Subscriber {
         const lens = this.qLen;
         const seqs = this.qSeq;
         const total = this.qBytes;
+        const count = this.qCount;
         this.qBuf = [];
         this.qOff = [];
         this.qLen = [];
         this.qSeq = [];
         this.qBytes = 0;
+        this.qCount = 0;
         if (this.pendingReset && bufs.includes(this.pendingReset.line)) {
           this.delivered = this.pendingReset.head;
           this.pendingReset = undefined;
@@ -451,7 +498,7 @@ export class Subscriber {
           const s = seqs[i]!;
           if (s > this.delivered) this.delivered = s;
         }
-        this.sent += n;
+        this.sent += count;
         this.room?.();
         if (n === 1) {
           const b = bufs[0]!;
@@ -511,6 +558,7 @@ export class Subscriber {
     this.qLen = [line.length];
     this.qSeq = [0];
     this.qBytes = line.length;
+    this.qCount = 1;
     this.liveBufs = [];
     this.liveOffs = [];
     this.liveLens = [];
@@ -531,6 +579,8 @@ export class Subscriber {
     this.qOff = [];
     this.qLen = [];
     this.qSeq = [];
+    this.qBytes = 0;
+    this.qCount = 0;
     this.liveBufs = [];
     this.liveOffs = [];
     this.liveLens = [];
@@ -552,6 +602,7 @@ export class EventBus {
   readonly replayStallMs: number;
   now: () => number;
   private subs = new Set<Subscriber>();
+  private soleSub: Subscriber | null = null;
   private listeners = new Set<BusListener>();
   private rawListeners = 0;
   private stopListeners = new Set<() => void>();
@@ -565,12 +616,19 @@ export class EventBus {
   private readonly nodePlain: boolean;
   private readonly nodePart: string;
   private readonly kindDirBufs: Buffer[];
+  private prefixSeqRaw = Buffer.allocUnsafe(128);
+  private prefixSeqPrefix: Buffer | null = null;
+  private prefixSeqBaseLen = 0;
+  private prefixSeqSlice: Buffer = Buffer.alloc(0);
   private lastSeqVal = -1;
-  private readonly seqRaw = Buffer.allocUnsafe(24);
   private seqLen = 0;
   private lastTimeVal = -1;
+  private timeGen = 0;
   private readonly midTimeRaw = Buffer.allocUnsafe(36);
   private midTimeSlice: Buffer = B_MID_TIME;
+  private readonly midTimeKindDirRaw: Buffer[];
+  private readonly midTimeKindDirSlice: (Buffer | undefined)[];
+  private readonly midTimeKindDirGen = new Int32Array(10);
   private readonly scratch: Matchable = { kind: "create", dir: false, path: undefined, from: undefined, labels: undefined, fromLabels: undefined };
   private inScratch = false;
   private lagSample = 0;
@@ -592,11 +650,16 @@ export class EventBus {
     this.nodePlain = isPlainAscii(o.node);
     this.nodePart = `,"node":"${o.node}","kind":"`;
     this.kindDirBufs = [];
+    this.midTimeKindDirRaw = [];
+    this.midTimeKindDirSlice = new Array(10);
     for (let i = 0; i < ENTRY_KINDS.length; i++) {
       const k = ENTRY_KINDS[i]!;
-      this.kindDirBufs.push(
-        Buffer.from(`,"node":"${o.node}","kind":"${k}","dir":false,"path":"`, "latin1"),
-        Buffer.from(`,"node":"${o.node}","kind":"${k}","dir":true,"path":"`, "latin1"),
+      const bFalse = Buffer.from(`,"node":"${o.node}","kind":"${k}","dir":false,"path":"`, "latin1");
+      const bTrue = Buffer.from(`,"node":"${o.node}","kind":"${k}","dir":true,"path":"`, "latin1");
+      this.kindDirBufs.push(bFalse, bTrue);
+      this.midTimeKindDirRaw.push(
+        Buffer.allocUnsafe(B_MID_TIME.length + 24 + bFalse.length),
+        Buffer.allocUnsafe(B_MID_TIME.length + 24 + bTrue.length),
       );
     }
     this.now = o.now ?? Date.now;
@@ -751,7 +814,8 @@ export class EventBus {
         if (this.nodePlain && this.journal.cursorPrefixPlain && Number.isFinite(time) && (!le || le.ascii)) {
           const vpLen = vpEnd - vpStart;
           const prefixBuf = this.journal.cursorPrefixBuf;
-          const kindDirBuf = this.kindDirBufs[kindIdx * 2 + (dir ? 1 : 0)]!;
+          const kdIdx = kindIdx * 2 + (dir ? 1 : 0);
+          const kindDirBuf = this.kindDirBufs[kdIdx]!;
           const labelLen = le ? le.tailBuf.length : 3;
           // 24 bytes headroom each for decimal seq and decimal time
           const maxLen = prefixBuf.length + 24 + B_MID_TIME.length + 24 + kindDirBuf.length + vpLen + labelLen;
@@ -759,36 +823,57 @@ export class EventBus {
           if (off >= 0) {
             const dst = this.journal.stageBuffer!;
             const seq = this.journal.nextSeq();
-            let p = off;
-            dst.set(prefixBuf, p);
-            p += prefixBuf.length;
+            if (prefixBuf !== this.prefixSeqPrefix) {
+              this.prefixSeqPrefix = prefixBuf;
+              this.prefixSeqBaseLen = prefixBuf.length;
+              if (this.prefixSeqBaseLen + 24 > this.prefixSeqRaw.length) {
+                this.prefixSeqRaw = Buffer.allocUnsafe(this.prefixSeqBaseLen + 32);
+              }
+              this.prefixSeqRaw.set(prefixBuf, 0);
+              this.lastSeqVal = -1;
+            }
+            const baseLen = this.prefixSeqBaseLen;
             if (seq === this.lastSeqVal + 1 && this.seqLen > 0) {
               this.lastSeqVal = seq;
-              let i = this.seqLen - 1;
-              while (i >= 0 && this.seqRaw[i] === 0x39) {
-                this.seqRaw[i--] = 0x30;
+              let i = baseLen + this.seqLen - 1;
+              while (i >= baseLen && this.prefixSeqRaw[i] === 0x39) {
+                this.prefixSeqRaw[i--] = 0x30;
               }
-              if (i >= 0) {
-                this.seqRaw[i]!++;
+              if (i >= baseLen) {
+                this.prefixSeqRaw[i]!++;
               } else {
-                this.seqRaw[0] = 0x31;
-                this.seqRaw[this.seqLen++] = 0x30;
+                this.prefixSeqRaw[baseLen] = 0x31;
+                this.prefixSeqRaw[baseLen + this.seqLen++] = 0x30;
+                this.prefixSeqSlice = this.prefixSeqRaw.subarray(0, baseLen + this.seqLen);
               }
             } else {
               this.lastSeqVal = seq;
-              this.seqLen = writeUintAscii(this.seqRaw, 0, seq);
+              const endSeq = writeUintAscii(this.prefixSeqRaw, baseLen, seq);
+              this.seqLen = endSeq - baseLen;
+              this.prefixSeqSlice = this.prefixSeqRaw.subarray(0, endSeq);
             }
-            for (let j = 0; j < this.seqLen; j++) dst[p++] = this.seqRaw[j]!;
             if (time !== this.lastTimeVal) {
               this.lastTimeVal = time;
+              this.timeGen++;
               this.midTimeRaw.set(B_MID_TIME, 0);
               const mtEnd = writeUintAscii(this.midTimeRaw, B_MID_TIME.length, time);
               this.midTimeSlice = this.midTimeRaw.subarray(0, mtEnd);
             }
-            dst.set(this.midTimeSlice, p);
-            p += this.midTimeSlice.length;
-            dst.set(kindDirBuf, p);
-            p += kindDirBuf.length;
+            let mtkd = this.midTimeKindDirSlice[kdIdx];
+            if (this.midTimeKindDirGen[kdIdx] !== this.timeGen || !mtkd) {
+              const raw = this.midTimeKindDirRaw[kdIdx]!;
+              const mt = this.midTimeSlice;
+              raw.set(mt, 0);
+              raw.set(kindDirBuf, mt.length);
+              mtkd = raw.subarray(0, mt.length + kindDirBuf.length);
+              this.midTimeKindDirSlice[kdIdx] = mtkd;
+              this.midTimeKindDirGen[kdIdx] = this.timeGen;
+            }
+            let p = off;
+            dst.set(this.prefixSeqSlice, p);
+            p += this.prefixSeqSlice.length;
+            dst.set(mtkd, p);
+            p += mtkd.length;
             vpBuf.copy(dst, p, vpStart, vpEnd);
             p += vpLen;
             if (le) {
@@ -810,10 +895,14 @@ export class EventBus {
             const kindBit = ENTRY_KIND_BITS[kindIdx]!;
             const sample = (this.lagSample++ & 63) === 0;
             const t0 = sample ? performance.now() : 0;
-            const share = this.subs.size > 1;
-            let sharedLine: Buffer | null = null;
-            for (const sub of this.subs) {
-              sharedLine = sub.offerEntryBuf(seq, kindBit, dir, vpBuf, vpStart, vpEnd, labels, dst, off, lineLen, share, sharedLine);
+            const sole = this.soleSub;
+            if (sole) {
+              sole.offerEntryBuf(seq, kindBit, dir, vpBuf, vpStart, vpEnd, labels, dst, off, lineLen, false, null);
+            } else {
+              let sharedLine: Buffer | null = null;
+              for (const sub of this.subs) {
+                sharedLine = sub.offerEntryBuf(seq, kindBit, dir, vpBuf, vpStart, vpEnd, labels, dst, off, lineLen, true, sharedLine);
+              }
             }
             if (sample) this.lagMs = Math.max(this.lagMs * 0.9, performance.now() - t0);
             return;
@@ -994,6 +1083,7 @@ export class EventBus {
         p = writeUintAscii(dst, p, seq);
         if (time !== this.lastTimeVal) {
           this.lastTimeVal = time;
+          this.timeGen++;
           this.midTimeRaw.set(B_MID_TIME, 0);
           const mtEnd = writeUintAscii(this.midTimeRaw, B_MID_TIME.length, time);
           this.midTimeSlice = this.midTimeRaw.subarray(0, mtEnd);
@@ -1029,10 +1119,14 @@ export class EventBus {
         m.fromLabels = undefined;
         const sample = (this.lagSample++ & 63) === 0;
         const t0 = sample ? performance.now() : 0;
-        const share = this.subs.size > 1;
-        let sharedLine: Buffer | null = null;
-        for (const sub of this.subs) {
-          sharedLine = sub.offerStageMatch(seq, m, dst, off, lineLen, share, sharedLine);
+        const sole = this.soleSub;
+        if (sole) {
+          sole.offerStageMatch(seq, m, dst, off, lineLen, false, null);
+        } else {
+          let sharedLine: Buffer | null = null;
+          for (const sub of this.subs) {
+            sharedLine = sub.offerStageMatch(seq, m, dst, off, lineLen, true, sharedLine);
+          }
         }
         if (sample) this.lagMs = Math.max(this.lagMs * 0.9, performance.now() - t0);
         return;
@@ -1126,13 +1220,19 @@ export class EventBus {
     const head = this.journal.head;
     sub.state = cur ? "replay" : "live";
     this.subs.add(sub);
+    this.syncSoleSub();
     this.arm();
     sub.start(cur, head).catch(() => sub.close());
     return sub;
   }
 
+  private syncSoleSub() {
+    this.soleSub = this.subs.size === 1 ? this.subs.values().next().value! : null;
+  }
+
   remove(s: Subscriber) {
     this.subs.delete(s);
+    this.syncSoleSub();
   }
 
   /** Entries held by each in-memory structure (see FanWatch.entries). */

@@ -72,6 +72,9 @@ export class LabelRules {
   private bufCache: (LabelBufSlot | undefined)[] = new Array(BUF_CACHE_SIZE);
   private allLo = 0;
   private allHi = 0;
+  private firstLit = false;
+  private firstByteOk = new Uint8Array(256);
+  private firstSingle: Buffer | null = null;
 
   /** `spec`: templates separated by a line feed, a semicolon or a comma. Throws on a bad template (so a typo in a setting is seen at start-up). */
   constructor(spec: string | string[] = []) {
@@ -103,6 +106,16 @@ export class LabelRules {
       if (idx < 32) this.allLo |= 1 << idx;
       else this.allHi |= 1 << (idx - 32);
       this.templates.push(t);
+    }
+    if (this.templates.length > 0 && this.templates.every((t) => t.textBuf[0] !== null)) {
+      this.firstLit = true;
+      let common: string | null = this.templates[0]!.text[0]!;
+      for (const t of this.templates) {
+        const b0 = t.textBuf[0]!;
+        if (b0.length > 0) this.firstByteOk[b0[0]!] = 1;
+        if (common !== null && t.text[0] !== common) common = null;
+      }
+      this.firstSingle = common !== null ? this.templates[0]!.textBuf[0]! : null;
     }
   }
 
@@ -176,6 +189,22 @@ export class LabelRules {
   entryBuf(buf: Buffer, start: number, end: number): LabelEntry | undefined {
     const n = this.templates.length;
     if (!n) return undefined;
+    if (this.firstLit) {
+      const p = start + 1;
+      if (p >= end) return undefined;
+      const c0 = buf[p]!;
+      if (c0 !== 0x2f) {
+        if (!this.firstByteOk[c0]) return undefined;
+        const fs = this.firstSingle;
+        if (fs !== null) {
+          const flen = fs.length;
+          const segEnd = p + flen;
+          if (segEnd > end || (segEnd < end && buf[segEnd] !== 0x2f) || !segEqualsBuf(buf, p, flen, fs)) {
+            return undefined;
+          }
+        }
+      }
+    }
     let lo = this.allLo;
     let hi = this.allHi;
     let pos = start + 1;

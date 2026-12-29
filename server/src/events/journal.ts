@@ -183,6 +183,8 @@ export async function decompressZstdFrames(data: Buffer, maxOutputLength: number
     const remain = maxOutputLength - total;
     if (remain < 0) throw new Error("zstd output exceeds limit");
     const frame = off === 0 && size === data.length ? data : data.subarray(off, off + size);
+    // When remain === 0, cap decompression to 1 byte so valid empty frames succeed
+    // while any non-empty output trips the total > maxOutputLength guard below.
     const out = await zstdDecompressAsync(frame, { maxOutputLength: Math.max(1, remain) });
     total += out.length;
     if (total > maxOutputLength) throw new Error("zstd output exceeds limit");
@@ -228,7 +230,7 @@ export function createZstdFrameSplitterDecompressor(chunkSize?: number): Transfo
           }
           const frame = buf.subarray(off, off + size);
           off += size;
-          const out = await decompress(frame, {});
+          const out = await decompress(frame, { maxOutputLength: MAX_ZSTD_FRAME_BYTES });
           if (this.destroyed) {
             carry = Buffer.alloc(0);
             return;

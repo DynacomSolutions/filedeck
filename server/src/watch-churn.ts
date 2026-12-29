@@ -286,6 +286,18 @@ export class WatchChurn {
             r.last = now;
             if ((r.events += count) > HOT * 4) r.level = Math.max(r.level, 5);
             else if (r.events > HOT * 2) r.level = Math.max(r.level, 4);
+            const old = this.queue.get(cached);
+            if (old && old.tree) {
+              const pressure = now < this.slowUntil || this.queue.size * 2 >= this.capacity || this.hot.size > 1;
+              const window = Math.min(this.cap, WINDOWS[Math.min(WINDOWS.length - 1, r.level + Number(pressure && r.level > 0))]!);
+              const due = old.first + window;
+              if (due !== old.due) {
+                old.due = due;
+                if (due < this.nextDue) this.nextDue = due;
+              }
+              if (old.members && !old.members.has(path)) this.include(old, path);
+              return;
+            }
             this.put(cached, now, r.level, true, path);
             return;
           }
