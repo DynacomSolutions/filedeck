@@ -198,9 +198,14 @@ test("failed repair preserves rows and repeated requests respect backoff", async
   app.sizes.watchedSince = () => original.scanned_at + 1;
   const fsp = (await import("node:fs/promises")).default;
   const opendir = fsp.opendir;
+  const readdir = fsp.readdir;
   t.mock.method(fsp, "opendir", async (p: string, options?: Parameters<typeof opendir>[1]) => {
     if (p === path.join(root, "data")) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
     return opendir(p, options);
+  });
+  t.mock.method(fsp, "readdir", async (p: string, options?: Parameters<typeof readdir>[1]) => {
+    if (p === path.join(root, "data")) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    return readdir(p, options as never);
   });
   const evidence = new Map([["/data", { path: "/data", scannedAt: original.scanned_at }]]);
   const finished = deferred();
@@ -408,6 +413,7 @@ for (const tableAvailable of [true, false]) {
     const policy = await fillMountPolicy(root, config.procMounts, "");
     const lstat = fs.promises.lstat.bind(fs.promises);
     const opendir = fs.promises.opendir.bind(fs.promises);
+    const readdir = fs.promises.readdir.bind(fs.promises);
     t.mock.method(fs.promises, "lstat", async (...args: Parameters<typeof lstat>) => {
       assert.ok(!String(args[0]).startsWith(nested + "/"), "the walker probed a child of the mount");
       const st = await lstat(...args);
@@ -421,6 +427,10 @@ for (const tableAvailable of [true, false]) {
     t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
       assert.ok(!String(args[0]).startsWith(nested), "the walker opened the mount");
       return opendir(...args);
+    });
+    t.mock.method(fs.promises, "readdir", async (...args: Parameters<typeof readdir>) => {
+      assert.ok(!String(args[0]).startsWith(nested), "the walker read the mount");
+      return readdir(...args);
     });
     const scan = app.sizes.scanRead("/ordinary", undefined, false, undefined, undefined, undefined, {
       policy, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false,
@@ -465,14 +475,22 @@ for (const when of ["during", "at the end of"] as const) {
         return current;
       },
     };
-    const opendir = fs.promises.opendir.bind(fs.promises);
-    t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
-      if (args[0] === tree) {
+    const onDirRead = (p: unknown) => {
+      if (p === tree) {
         opened++;
         if (when === "during") clock += 1000;
       }
-      if (when === "during") assert.ok(!String(args[0]).startsWith(path.join(tree, "bind")));
+      if (when === "during") assert.ok(!String(p).startsWith(path.join(tree, "bind")));
+    };
+    const opendir = fs.promises.opendir.bind(fs.promises);
+    const readdir = fs.promises.readdir.bind(fs.promises);
+    t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
+      onDirRead(args[0]);
       return opendir(...args);
+    });
+    t.mock.method(fs.promises, "readdir", async (...args: Parameters<typeof readdir>) => {
+      onDirRead(args[0]);
+      return readdir(...args);
     });
     const options = {
       policy, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false,
@@ -559,9 +577,14 @@ test("configured group walks skip denied children and same-device binds", async 
     `2 1 ${dev} /source /data/bind rw - ext4 /dev/data rw`,
   ].join("\n"));
   const opendir = fs.promises.opendir.bind(fs.promises);
+  const readdir = fs.promises.readdir.bind(fs.promises);
   t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
     assert.ok(!["denied", "bind"].some((p) => String(args[0]).startsWith(path.join(root, "data", p))));
     return opendir(...args);
+  });
+  t.mock.method(fs.promises, "readdir", async (...args: Parameters<typeof readdir>) => {
+    assert.ok(!["denied", "bind"].some((p) => String(args[0]).startsWith(path.join(root, "data", p))));
+    return readdir(...args);
   });
   const groupScan = (app.sizes as SizeStore & { groupScan: Parameters<typeof mountFill>[3] }).groupScan;
   const outcome = await new Promise<string>((resolve) => {
@@ -717,9 +740,8 @@ test("a timed-out fill resumes completed branches and excludes foreground pauses
   let paused = false;
   let completed: string | undefined;
   t.mock.method(performance, "now", () => clock);
-  const opendir = fs.promises.opendir.bind(fs.promises);
-  t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
-    const p = path.relative(root, String(args[0]));
+  const onBranchRead = (target: unknown) => {
+    const p = path.relative(root, String(target));
     if (p === "tree/a" || p === "tree/b") {
       if (!retry && completed) clock += 100;
       else if (!retry) completed = p;
@@ -728,7 +750,16 @@ test("a timed-out fill resumes completed branches and excludes foreground pauses
         clock += 25;
       }
     }
+  };
+  const opendir = fs.promises.opendir.bind(fs.promises);
+  const readdir = fs.promises.readdir.bind(fs.promises);
+  t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
+    onBranchRead(args[0]);
     return opendir(...args);
+  });
+  t.mock.method(fs.promises, "readdir", async (...args: Parameters<typeof readdir>) => {
+    onBranchRead(args[0]);
+    return readdir(...args);
   });
   const scan = () => app.sizes.scanRead("/tree", undefined, false, undefined, undefined, undefined, {
     policy, needed: async () => true, denied: () => false, skipCurrent: true, run,
@@ -817,9 +848,14 @@ test("mount fill serialises disjoint and overlapping walks", { timeout: 10000 },
   // Hold each directory open past the scheduler's yield so a second
   // disjoint walk would overlap the first if it were allowed to start.
   const opendir = fs.promises.opendir.bind(fs.promises);
+  const readdir = fs.promises.readdir.bind(fs.promises);
   t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
     await new Promise(resolve => setTimeout(resolve, 75));
     return opendir(...args);
+  });
+  t.mock.method(fs.promises, "readdir", async (...args: Parameters<typeof readdir>) => {
+    await new Promise(resolve => setTimeout(resolve, 75));
+    return readdir(...args);
   });
   reload();
   await done.promise;
@@ -974,4 +1010,38 @@ test("cached rows of a missing folder answer topConsumers requests like cachedOn
   const { entries, stale } = await response.json() as { entries: { path: string }[]; stale?: boolean };
   assert.deepEqual(entries.map((e) => e.path), ["/gone", "/gone/sub"]);
   assert.equal(stale, true);
+});
+
+test("applyChanged marks folder stale and refuses to commit when the mount table becomes unreadable", async (t) => {
+  const { dir, root, app, config } = setup();
+  t.after(() => app.close());
+  const d = path.join(root, "d");
+  fs.mkdirSync(path.join(d, "bind"), { recursive: true });
+  fs.writeFileSync(path.join(d, "keep"), "elevenbytes");
+  fs.writeFileSync(path.join(d, "bind/big"), "x".repeat(5000));
+  const dev = mountDevice(BigInt(fs.statSync(d).dev));
+  const table = path.join(dir, "mountinfo");
+  fs.writeFileSync(table, [
+    `1 0 ${dev} / / rw - ext4 /dev/data rw`,
+    `2 1 ${dev} /elsewhere /d/bind rw - ext4 /dev/data rw`,
+  ].join("\n") + "\n");
+  const policy = await fillMountPolicy(root, config.procMounts, "");
+  await app.sizes.scanRead("/d", undefined, false, undefined, undefined, undefined, {
+    policy, needed: async () => true, denied: () => false, skipCurrent: true, foregroundRunning: () => false,
+  });
+  assert.equal((await app.sizes.treeTop("/d"))?.tot.bytes, 11);
+  // Warm watchPolicy via applyChanged, then remove the mount table so refresh() returns undefined.
+  fs.writeFileSync(path.join(d, "keep"), "elevenbytes!");
+  assert.equal(await app.sizes.applyChanged("/d"), true);
+  assert.equal((await app.sizes.treeTop("/d"))?.tot.bytes, 12);
+  fs.unlinkSync(table);
+  fs.writeFileSync(path.join(d, "keep"), "thirteenbytes");
+  assert.equal(await app.sizes.applyChanged("/d"), true);
+  // Totals must NOT absorb the 5000-byte bind mount, and /d must be marked stale.
+  assert.equal((await app.sizes.treeTop("/d"))?.tot.bytes, 12);
+  const res = await app.request("/api/du?path=/d&cachedOnly=1");
+  assert.equal(res.status, 200);
+  const body = await res.json() as { stale?: boolean; entries: { path: string; bytes: number }[] };
+  assert.equal(body.entries.find((e) => e.path === "/d")?.bytes, 12);
+  assert.equal(body.stale, true);
 });

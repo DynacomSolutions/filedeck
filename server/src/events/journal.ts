@@ -252,11 +252,16 @@ export function createZstdFrameSplitterDecompressor(chunkSize?: number): Transfo
   });
 }
 
-function compressFrame(codec: Codec, data: Buffer): Promise<Buffer> {
+async function compressFrame(codec: Codec, data: Buffer): Promise<Buffer> {
   if (codec === "zstd") {
-    if (!zstdCompressAsync) return Promise.reject(new Error("zstd compression unavailable"));
+    if (!zstdCompressAsync) throw new Error("zstd compression unavailable");
     const opts = ZSTD_LEVEL_PARAM !== undefined ? { params: { [ZSTD_LEVEL_PARAM]: 1 } } : {};
-    return zstdCompressAsync(data, opts);
+    if (data.length <= MAX_ZSTD_FRAME_BYTES) return zstdCompressAsync(data, opts);
+    const frames: Buffer[] = [];
+    for (let off = 0; off < data.length; off += MAX_ZSTD_FRAME_BYTES) {
+      frames.push(await zstdCompressAsync(data.subarray(off, off + MAX_ZSTD_FRAME_BYTES), opts));
+    }
+    return Buffer.concat(frames);
   }
   return gzipCompress(data, { level: constants.Z_BEST_SPEED });
 }

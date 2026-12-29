@@ -523,7 +523,7 @@ struct cent {
 	short fi; /* owning filesystem index for O(1) stale-slot reclamation */
 	unsigned short klen;
 	unsigned short plen;
-	unsigned char gone; /* 1 = permanently deleted handle (ESTALE/ENOENT/(deleted)); survives dir renames */
+	unsigned char gone; /* 1 = proven-unlinked handle (open fd with fstat st_nlink == 0); survives dir renames */
 	unsigned char key[KEYMAX];
 	char *path;
 };
@@ -672,7 +672,8 @@ static void cache_clear_fs(const int *fsid) {
 #define SHOWN 0 /* resolve_open: the place was found */
 #define NOT_HERE 1 /* this mount does not show the folder (a final answer for this mount) */
 #define TRY_AGAIN (-1) /* an error that may pass (no memory, no descriptor, a race): nothing is cached */
-#define GONE (-2) /* the folder is deleted: no mount shows it, and none ever will (its handle never names another folder) */
+#define GONE (-2) /* ESTALE/ENOENT: no mount shows it right now; stops asking other mounts, cached for this fs_gen */
+#define PROVEN_GONE (-3) /* open fd with fstat st_nlink == 0: permanently unlinked; survives per-fs dir renames */
 
 /*
  * Place in the filesystem ("rel": "/" or a path from the filesystem's top) of the directory a file handle names, found through one mount.
@@ -705,7 +706,11 @@ static int resolve_open(const struct mnt *m, struct file_handle *fh, char *dst, 
 	if (n <= 0) ret = TRY_AGAIN;
 	else {
 		p[n] = 0;
-		if (n > 10 && !strcmp(p + n - 10, " (deleted)")) ret = GONE;
+		if (n > 10 && !strcmp(p + n - 10, " (deleted)")) {
+			struct stat st;
+			if (fstat(fd, &st) != 0) ret = TRY_AGAIN;
+			else if (st.st_nlink == 0) ret = PROVEN_GONE;
+		}
 	}
 	/* the path must lie under the mount point of this mount (a folder outside the mount's root has no path through it) */
 	const char *sub = p;
@@ -740,10 +745,11 @@ static int resolve_h(int fi, const unsigned char *key, size_t klen, uint64_t h, 
 		return 0;
 	}
 	n_misses++;
-	int shown = 0, gone = 0, again = 0;
+	int shown = 0, gone = 0, proven_gone = 0, again = 0;
 	for (int i = 0; i < fss[fi].nm && !shown && !gone; i++) {
 		int r = resolve_open(&fss[fi].m[i], fh, dst, cap);
 		if (r == SHOWN) shown = 1;
+		else if (r == PROVEN_GONE) { gone = 1; proven_gone = 1; }
 		else if (r == GONE) gone = 1;
 		else if (r == TRY_AGAIN) again = 1;
 	}
@@ -753,7 +759,7 @@ static int resolve_h(int fi, const unsigned char *key, size_t klen, uint64_t h, 
 		if (out_len) *out_len = n;
 		return 0;
 	}
-	if (gone || !again) cache_put_h(fi, fgen, key, klen, h, "", 0, gone); /* final: gone (permanent), or every mount said "not here" */
+	if (gone || !again) cache_put_h(fi, fgen, key, klen, h, "", 0, proven_gone); /* final: proven_gone (permanent), or gone/not-here (scoped to fs_gen) */
 	return -1;
 }
 

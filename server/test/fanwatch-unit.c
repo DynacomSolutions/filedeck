@@ -17,11 +17,15 @@
 #include <string.h>
 #include <unistd.h>
 static unsigned long long fake_opens;
+static int dead_dir_fd = -1;
+static const char *live_del_dir;
 static int fake_open_by_handle_at(int mfd, struct file_handle *fh, int flags) {
 	(void)mfd;
 	fake_opens++;
 	if (fh->handle_bytes == 8 && !memcmp(fh->f_handle, "DIRHLOST", 8)) return errno = ENOENT, -1;
 	if (fh->handle_bytes == 8 && !memcmp(fh->f_handle, "DIRHGONE", 8)) return errno = ESTALE, -1;
+	if (fh->handle_bytes == 8 && !memcmp(fh->f_handle, "DIRHDEAD", 8)) return dead_dir_fd >= 0 ? fcntl(dead_dir_fd, F_DUPFD_CLOEXEC, 0) : (errno = ESTALE, -1);
+	if (fh->handle_bytes == 8 && !memcmp(fh->f_handle, "DIRHDELN", 8)) return live_del_dir ? open(live_del_dir, flags | O_PATH) : (errno = ENOENT, -1);
 	if (fh->handle_bytes == 8 && !memcmp(fh->f_handle, "DIRHOUTS", 8)) return open("/", flags | O_PATH);
 	return errno = EBADF, -1;
 }
@@ -43,7 +47,7 @@ static const unsigned char DIRH[8] = "DIRHANDL";
 static const unsigned char DIRH2[8] = "DIRHAND2";
 static const unsigned char DIRH3[8] = "DIRHAND3";
 static const unsigned char DIRH4[8] = "DIRHAND4";
-static const unsigned char *const HANDLES[] = {DIRH, DIRH2, (const unsigned char *)"DIRHGONE", (const unsigned char *)"DIRHOUTS", (const unsigned char *)"DIRHNEWH", (const unsigned char *)"DIRHLOST", DIRH3, DIRH4};
+static const unsigned char *const HANDLES[] = {DIRH, DIRH2, (const unsigned char *)"DIRHGONE", (const unsigned char *)"DIRHOUTS", (const unsigned char *)"DIRHNEWH", (const unsigned char *)"DIRHLOST", DIRH3, DIRH4, (const unsigned char *)"DIRHDEAD", (const unsigned char *)"DIRHDELN"};
 static int fsid[2] = {1, 2};
 
 static void prime_fs(const int fs[2], const char *path, const unsigned char *handle) {
@@ -215,24 +219,44 @@ int main(int argc, char **argv) {
 		feed_fs(fsid2, FAN_CREATE, 1, &r_other); /* fs1: must hit */
 		stats_emit();
 	} else if (!strcmp(sc, "dir-rename-gone")) {
-		/* Permanently deleted handles (GONE / ESTALE) survive per-FS directory renames,
-		 * while outside-mount negative entries (NOT_HERE) are re-checked after a dir rename. */
+		/* Proven-unlinked handles (open fd + fstat st_nlink == 0) survive per-FS dir renames,
+		 * while ESTALE (GONE) and outside-mount (NOT_HERE) negative entries are re-checked. */
+		char unlinked[PATH_MAX];
+		snprintf(unlinked, sizeof unlinked, "%s/unlinked", dir);
+		if (mkdir(unlinked, 0700) != 0) return 3;
+		dead_dir_fd = open(unlinked, O_PATH | O_CLOEXEC);
+		if (dead_dir_fd < 0) return 4;
+		if (rmdir(unlinked) != 0) return 5;
 		prime("/x/a");
+		struct R rdead = {FAN_EVENT_INFO_TYPE_DFID_NAME, "z", 8, 8, 0, 8};
 		struct R rgone = {FAN_EVENT_INFO_TYPE_DFID_NAME, "a", 8, 8, 0, 2};
 		struct R routs = {FAN_EVENT_INFO_TYPE_DFID_NAME, "b", 8, 8, 0, 3};
-		feed(FAN_CREATE, 1, &rgone); /* miss -> 1 open (ESTALE), cached GONE */
-		feed(FAN_CREATE, 1, &routs); /* miss -> 2 opens (outside binds), cached NOT_HERE */
+		feed(FAN_CREATE, 1, &rdead); /* miss -> 1 open (PROVEN_GONE, nlink=0), cached gone=1 */
+		feed(FAN_CREATE, 1, &rgone); /* miss -> 1 open (ESTALE), cached gone=0 */
+		feed(FAN_CREATE, 1, &routs); /* miss -> 2 opens (outside binds), cached gone=0 */
 		struct R mv[2] = {
 			{FAN_EVENT_INFO_TYPE_OLD_DFID_NAME, "moved", 8, 8, 0, 0},
 			{FAN_EVENT_INFO_TYPE_NEW_DFID_NAME, "dest", 8, 8, 0, 0},
 		};
 		feed(FAN_RENAME | FAN_ONDIR, 2, mv); /* clears fs0 cache_gen */
-		feed(FAN_CREATE, 1, &rgone); /* must hit GONE (0 new opens) */
+		feed(FAN_CREATE, 1, &rdead); /* must hit PROVEN_GONE (0 new opens) */
+		feed(FAN_CREATE, 1, &rgone); /* must miss ESTALE (1 new open) */
 		feed(FAN_CREATE, 1, &routs); /* must miss NOT_HERE (2 new opens) */
+		close(dead_dir_fd);
+		dead_dir_fd = -1;
 		stats_emit();
 		out_flush();
 		printf("calls=%llu\n", fake_opens);
 		return 0;
+	} else if (!strcmp(sc, "dir-live-deleted-suffix")) {
+		/* A live directory whose literal name ends in " (deleted)" has st_nlink > 0 and must not be marked GONE. */
+		char live[PATH_MAX];
+		snprintf(live, sizeof live, "%s/job (deleted)", dir);
+		if (mkdir(live, 0700) != 0) return 3;
+		live_del_dir = live;
+		struct R rlive = {FAN_EVENT_INFO_TYPE_DFID_NAME, "ok", 8, 8, 0, 9};
+		feed(FAN_CREATE, 1, &rlive);
+		stats_emit();
 	} else if (!strcmp(sc, "rename-held")) {
 		ev1(FAN_MODIFY, "a"); /* reported */
 		ev1(FAN_MODIFY, "a"); /* held back: inside the second */

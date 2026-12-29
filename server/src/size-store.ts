@@ -3602,6 +3602,10 @@ export class SizeStore {
     }
     await this.tail;
     const policy = this.watchPolicy ? await this.watchPolicy.refresh() : await this.o.mountPolicy?.();
+    if (this.o.mountPolicy && !policy) {
+      this.markStale(v);
+      return undefined;
+    }
     if (policy) this.watchPolicy = policy;
     const applied = await this.refreshEntries(v, st, policy, ctl, () => !this.stopping).catch(() => false);
     if (!applied) this.markStale(v);

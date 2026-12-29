@@ -174,9 +174,19 @@ test("directory rename invalidates only the affected filesystem and keeps other 
   assert.match(lines.at(-1)!, /hits=3 misses=1 .*unresolved=1 emitted=2/);
 });
 
-test("directory rename keeps permanently deleted (GONE) negative entries cached while clearing outside-mount entries", { skip }, () => {
-  const r = neg("dir-rename-gone");
-  assert.equal(r.unresolved, 4);
-  assert.equal(r.opens, 5, "1 open for GONE + 2 opens for NOT_HERE before rename, 0 for GONE + 2 for NOT_HERE after rename");
-  assert.equal(r.calls, 5);
+test("directory rename keeps proven-unlinked (nlink=0) entries cached while re-checking ESTALE and outside-mount entries", { skip }, () => {
+  const dir = fs.mkdtempSync(path.join(work, "gone-"));
+  const out = run("dir-rename-gone", dir);
+  const stats = out.find((l) => l.startsWith("#stats "))!;
+  const calls = Number(out.find((l) => l.startsWith("calls="))!.slice(6));
+  const num = (k: string) => Number(stats.match(new RegExp(`\\b${k}=(\\d+)`))![1]);
+  assert.equal(num("unresolved"), 6);
+  assert.equal(num("opens"), 7, "1 open PROVEN_GONE + 1 open ESTALE + 2 opens NOT_HERE before rename; 0 + 1 + 2 after rename");
+  assert.equal(calls, 7);
+});
+
+test("live directory whose name ends in ' (deleted)' is resolved and emits events", { skip }, () => {
+  const dir = fs.mkdtempSync(path.join(work, "live-del-"));
+  const lines = run("dir-live-deleted-suffix", dir);
+  assert.deepEqual(lines.slice(0, -1), [`C f ${dir}/job (deleted)/ok`]);
 });
