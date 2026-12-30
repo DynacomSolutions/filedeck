@@ -232,8 +232,7 @@ async fn stat(State(s): State<AppState>, Query(q): Params) -> Response {
 }
 
 const NOSNIFF: (&str, &str) = ("x-content-type-options", "nosniff");
-const CSP_SANDBOXED: &str =
-    "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+const CSP_SANDBOXED: &str = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
 const CSP_MEDIA: &str =
     "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
 
@@ -242,7 +241,12 @@ const CSP_MEDIA: &str =
 /// CORS failures on native media fetches. Scriptable/active types (including `image/svg+xml` and
 /// any SVG/XML variant) and all non-media types keep `sandbox`.
 fn is_non_scriptable_media_mime(mime: &str) -> bool {
-    let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     if base.contains("svg") || base.ends_with("+xml") || base.ends_with("/xml") {
         return false;
     }
@@ -328,7 +332,10 @@ async fn serve(
         }
     };
     put(NOSNIFF.0, NOSNIFF.1);
-    put("content-security-policy", csp_for_file_read(f.mime, download));
+    put(
+        "content-security-policy",
+        csp_for_file_read(f.mime, download),
+    );
     put("content-type", f.mime);
     put("accept-ranges", "bytes");
     put("last-modified", &http_date(f.mtime_ms));
