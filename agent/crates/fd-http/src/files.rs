@@ -232,10 +232,34 @@ async fn stat(State(s): State<AppState>, Query(q): Params) -> Response {
 }
 
 const NOSNIFF: (&str, &str) = ("x-content-type-options", "nosniff");
-const CSP: (&str, &str) = (
-    "content-security-policy",
-    "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'",
-);
+const CSP_SANDBOXED: &str = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+const CSP_MEDIA: &str =
+    "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+
+/// Non-scriptable media types (`video/*`, `audio/*`, and raster `image/*`) served inline drop
+/// `sandbox` so browsers do not render them in an opaque (`origin: null`) document that triggers
+/// CORS failures on native media fetches. Scriptable/active types (including `image/svg+xml` and
+/// any SVG/XML variant) and all non-media types keep `sandbox`.
+fn is_non_scriptable_media_mime(mime: &str) -> bool {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base.contains("svg") || base.ends_with("+xml") || base.ends_with("/xml") {
+        return false;
+    }
+    base.starts_with("video/") || base.starts_with("audio/") || base.starts_with("image/")
+}
+
+fn csp_for_file_read(mime: &str, download: bool) -> &'static str {
+    if !download && is_non_scriptable_media_mime(mime) {
+        CSP_MEDIA
+    } else {
+        CSP_SANDBOXED
+    }
+}
 
 /// `encodeURIComponent`: everything except letters, digits and `-_.!~*'()` is escaped.
 fn uri_component(s: &str) -> String {
@@ -308,7 +332,10 @@ async fn serve(
         }
     };
     put(NOSNIFF.0, NOSNIFF.1);
-    put(CSP.0, CSP.1);
+    put(
+        "content-security-policy",
+        csp_for_file_read(f.mime, download),
+    );
     put("content-type", f.mime);
     put("accept-ranges", "bytes");
     put("last-modified", &http_date(f.mtime_ms));
@@ -385,5 +412,56 @@ mod tests {
             "attachment; filename=\"__x___\"; filename*=UTF-8''%C3%A9%22x%5C%F0%9F%98%80"
         );
         assert_eq!(uri_component("a-b_c.d!e~f*g'h(i)"), "a-b_c.d!e~f*g'h(i)");
+    }
+
+    #[test]
+    fn csp_drops_sandbox_only_for_inline_non_scriptable_media() {
+        for mime in [
+            "video/mp4",
+            "VIDEO/MP4; codecs=\"avc1\"",
+            "video/webm",
+            "video/x-matroska",
+            "audio/mpeg",
+            "audio/ogg; codecs=opus",
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif",
+            "image/avif",
+        ] {
+            assert_eq!(csp_for_file_read(mime, false), CSP_MEDIA, "{mime} inline");
+            assert_eq!(
+                csp_for_file_read(mime, true),
+                CSP_SANDBOXED,
+                "{mime} download"
+            );
+        }
+        for mime in [
+            "image/svg+xml",
+            "IMAGE/SVG+XML; charset=utf-8",
+            "image/svg",
+            "image/custom+xml",
+            "image/xml",
+            "text/html",
+            "application/xhtml+xml",
+            "application/javascript",
+            "application/pdf",
+            "text/plain",
+            "application/octet-stream",
+            "application/json",
+        ] {
+            assert_eq!(
+                csp_for_file_read(mime, false),
+                CSP_SANDBOXED,
+                "{mime} inline"
+            );
+            assert_eq!(
+                csp_for_file_read(mime, true),
+                CSP_SANDBOXED,
+                "{mime} download"
+            );
+        }
+        assert!(!CSP_MEDIA.contains("sandbox"));
+        assert!(CSP_SANDBOXED.starts_with("sandbox; "));
     }
 }
