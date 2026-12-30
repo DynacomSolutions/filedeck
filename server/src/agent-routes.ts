@@ -26,9 +26,8 @@ import type { IndexCache } from "./index-cache.ts";
 import type { Jobs } from "./jobs.ts";
 import type { Config } from "./config.ts";
 
-const SAFE_HEADERS = {
+const NOSNIFF_HEADER = {
   "X-Content-Type-Options": "nosniff",
-  "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'",
 };
 
 function dispo(name: string) {
@@ -140,7 +139,8 @@ export function registerFileRoutes(app: Hono, cfg: Config, jobs: Jobs, feedRef: 
     const name = path.basename(f.r.real);
     const range = ops.parseRange(c.req.header("range"), f.size);
     const headers: Record<string, string> = {
-      ...SAFE_HEADERS,
+      ...NOSNIFF_HEADER,
+      "Content-Security-Policy": ops.cspForFileRead(f.mime, download),
       "Content-Type": f.mime,
       "Accept-Ranges": "bytes",
       "Last-Modified": new Date(f.mtime).toUTCString(),

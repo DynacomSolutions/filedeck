@@ -383,6 +383,25 @@ export function mimeFor(name: string): string {
   return MIME[ext] ?? "application/octet-stream";
 }
 
+export const SANDBOXED_CSP = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+export const MEDIA_CSP = "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+
+/**
+ * Non-scriptable media types (`video/*`, `audio/*`, and raster `image/*`) served inline
+ * drop `sandbox` so browsers do not render them in an opaque (`origin: null`) document
+ * that triggers CORS failures on native media fetches. Scriptable/active types (including
+ * `image/svg+xml` and any SVG/XML variant) and all non-media types keep `sandbox`.
+ */
+export function isNonScriptableMediaMime(mime: string): boolean {
+  const base = mime.split(";", 1)[0]!.trim().toLowerCase();
+  if (base.includes("svg") || base.endsWith("+xml") || base.endsWith("/xml")) return false;
+  return base.startsWith("video/") || base.startsWith("audio/") || base.startsWith("image/");
+}
+
+export function cspForFileRead(mime: string, download: boolean): string {
+  return !download && isNonScriptableMediaMime(mime) ? MEDIA_CSP : SANDBOXED_CSP;
+}
+
 export async function openFile(root: string, p: string): Promise<Opened> {
   const r = resolveRead(root, p);
   // O_NONBLOCK: a FIFO swapped in after resolution must not hang the open; the type is checked on the descriptor.

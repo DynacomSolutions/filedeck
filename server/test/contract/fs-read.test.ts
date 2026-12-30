@@ -10,6 +10,13 @@ const setup = (root: string) => {
   fs.mkdirSync(path.join(root, "d"));
   fs.writeFileSync(path.join(root, "d/digits.txt"), "0123456789".repeat(10)); // 100 bytes
   fs.writeFileSync(path.join(root, "d/p.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  fs.writeFileSync(path.join(root, "d/p.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+  fs.writeFileSync(path.join(root, "d/p.webp"), Buffer.from("RIFFxxxxWEBP"));
+  fs.writeFileSync(path.join(root, "d/icon.svg"), '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  fs.writeFileSync(path.join(root, "d/clip.mp4"), "0123456789".repeat(10));
+  fs.writeFileSync(path.join(root, "d/clip.webm"), "webm-bytes");
+  fs.writeFileSync(path.join(root, "d/song.mp3"), "mp3-bytes");
+  fs.writeFileSync(path.join(root, "d/doc.pdf"), "%PDF-1.4");
   fs.writeFileSync(path.join(root, "d/page.html"), "<b>x</b>");
   fs.writeFileSync(path.join(root, "d/data.bin"), Buffer.from([1, 0, 2, 3]));
   fs.writeFileSync(path.join(root, "d/empty.txt"), "");
@@ -40,9 +47,59 @@ contractTest("content types: images and PDF keep theirs, pages are served as pla
   withAgent({ setup, prefix: "fd-read-" }, async (app) => {
     const type = async (p: string) => (await app.request(`/api/fs/read?path=/d/${p}`)).headers.get("content-type");
     assert.equal(await type("p.png"), "image/png");
+    assert.equal(await type("icon.svg"), "image/svg+xml");
+    assert.equal(await type("clip.mp4"), "video/mp4");
+    assert.equal(await type("song.mp3"), "audio/mpeg");
+    assert.equal(await type("doc.pdf"), "application/pdf");
     assert.equal(await type("page.html"), "text/plain");
     assert.equal(await type("data.bin"), "application/octet-stream");
     assert.equal(await type("noext"), "application/octet-stream");
+  }),
+);
+
+contractTest("csp: inline non-scriptable media drops sandbox, svg/non-media/downloads keep sandbox", () =>
+  withAgent({ setup, prefix: "fd-read-" }, async (app) => {
+    const MEDIA_CSP = "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+    const SANDBOXED_CSP = `sandbox; ${MEDIA_CSP}`;
+    for (const [file, expectedMime] of [
+      ["clip.mp4", "video/mp4"],
+      ["clip.webm", "video/webm"],
+      ["song.mp3", "audio/mpeg"],
+      ["p.png", "image/png"],
+      ["p.jpg", "image/jpeg"],
+      ["p.webp", "image/webp"],
+    ] as const) {
+      const r = await app.request(`/api/fs/read?path=/d/${file}`);
+      assert.equal(r.status, 200, file);
+      assert.equal(r.headers.get("content-type"), expectedMime, file);
+      assert.equal(r.headers.get("content-security-policy"), MEDIA_CSP, file);
+      assert.equal(r.headers.get("x-content-type-options"), "nosniff", file);
+      assert.equal(r.headers.get("content-disposition"), "inline", file);
+      assert.equal(r.headers.get("accept-ranges"), "bytes", file);
+      assert.equal(r.headers.get("access-control-allow-origin"), null, file);
+
+      const dl = await app.request(`/api/fs/download?path=/d/${file}`);
+      assert.equal(dl.status, 200, `download ${file}`);
+      assert.equal(dl.headers.get("content-security-policy"), SANDBOXED_CSP, `download ${file}`);
+      assert.match(dl.headers.get("content-disposition") ?? "", /^attachment;/, `download ${file}`);
+    }
+
+    const part = await app.request("/api/fs/read?path=/d/clip.mp4", { headers: { range: "bytes=0-9" } });
+    assert.equal(part.status, 206);
+    assert.equal(part.headers.get("content-security-policy"), MEDIA_CSP);
+    assert.equal(part.headers.get("content-range"), "bytes 0-9/100");
+    assert.equal(part.headers.get("accept-ranges"), "bytes");
+    assert.equal(part.headers.get("content-disposition"), "inline");
+    assert.equal(part.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(part.headers.get("access-control-allow-origin"), null);
+    assert.equal(await part.text(), "0123456789");
+
+    for (const file of ["icon.svg", "page.html", "doc.pdf", "digits.txt", "data.bin"]) {
+      const r = await app.request(`/api/fs/read?path=/d/${file}`);
+      assert.equal(r.status, 200, file);
+      assert.equal(r.headers.get("content-security-policy"), SANDBOXED_CSP, file);
+      assert.equal(r.headers.get("x-content-type-options"), "nosniff", file);
+    }
   }),
 );
 

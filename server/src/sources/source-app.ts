@@ -15,9 +15,8 @@ import { SearchGate, parseSearch, searchTree } from "../search.ts";
 import { whenAborted } from "../abort.ts";
 import type { SourceBackend, SourceEntry, SourceStat } from "./types.ts";
 
-const SAFE_HEADERS = {
+const NOSNIFF_HEADER = {
   "X-Content-Type-Options": "nosniff",
-  "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'",
 };
 const dispo = (name: string) => {
   const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
@@ -141,9 +140,11 @@ export function createSourceApp(name: string, backend: SourceBackend, o: SourceA
     const s = await needRead(p);
     if (s.type === "dir") throw new FsError(400, "is a directory");
     if (s.type !== "file") throw new FsError(400, "not a regular file");
+    const mime = mimeFor(p);
     const headers: Record<string, string> = {
-      ...SAFE_HEADERS,
-      "Content-Type": mimeFor(p),
+      ...NOSNIFF_HEADER,
+      "Content-Security-Policy": ops.cspForFileRead(mime, download),
+      "Content-Type": mime,
       "Accept-Ranges": "bytes",
       "Last-Modified": new Date(s.mtime || 0).toUTCString(),
       "Content-Disposition": download ? dispo(base(p)) : "inline",
