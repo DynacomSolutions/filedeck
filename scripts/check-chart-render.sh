@@ -147,6 +147,20 @@ helm template t "$future_chart" "${postgres[@]}" --set hub.replicas=2 --set hub.
   --set vaultCheck.existingClaim=filedeck-vault | check_hub_store postgres 2
 expect_hub_error 'Postgres requires a name and key' "$future_chart" --set hub.store.type=postgres
 expect_hub_error 'Postgres requires a name and key' "$future_chart" "${postgres[@]}" --set hub.store.postgres.caSecret.key=
+expect_hub_error 'not both' "$future_chart" "${postgres[@]}" \
+  --set hub.store.postgres.caConfigMap.name=postgres-ca --set hub.store.postgres.caConfigMap.key=ca.crt
+helm template t "$future_chart" --set hub.store.type=postgres \
+  --set hub.store.postgres.urlSecret.name=runtime-login --set hub.store.postgres.urlSecret.key=uri \
+  --set hub.store.postgres.caConfigMap.name=postgres-ca --set hub.store.postgres.caConfigMap.key=ca.crt \
+  -s templates/hub.yaml | python3 -c '
+import sys, yaml
+dep = next(d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "Deployment")
+vols = {v["name"]: v for v in dep["spec"]["template"]["spec"]["volumes"]}
+assert vols["postgres"]["projected"]["sources"] == [
+    {"secret": {"name": "runtime-login", "items": [{"key": "uri", "path": "url"}]}},
+    {"configMap": {"name": "postgres-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+]
+'
 for tag in 0.13.0 0.14.0 latest 0.14.1-rc.1; do
   expect_hub_error 'Postgres mode requires both chart appVersion and image tag' "$future_chart" "${postgres[@]}" \
     --set "image.tag=$tag" --set "$old_override=true"
