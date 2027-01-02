@@ -175,8 +175,9 @@ hub:
     postgres:
       # Use the runtime login URL for the writable pooler. Include sslmode=verify-full.
       urlSecret: {name: "", key: ""}
-      # PEM CA certificate for the writable pooler.
+      # PEM CA certificate for the writable pooler. Set either caSecret or caConfigMap (not both).
       caSecret: {name: "", key: ""}
+      caConfigMap: {name: "", key: ""}
   # Port for the hub metrics listener. Use a different port from the file API.
   metricsPort: 9091
   # Optional VictoriaMetrics base URL for the storage IO view.

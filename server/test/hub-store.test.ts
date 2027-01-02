@@ -68,11 +68,22 @@ test("Postgres accepts verified TLS from a URL file and rejects weaker settings"
   assert.doesNotMatch(inspect(config, { showHidden: true }), /example%21|postgresql:\/\//);
 
   for (const query of ["", "?sslmode=disable", "?sslmode=prefer", "?sslmode=require", "?sslmode=verify-ca",
-    "?sslmode=verify-full&sslmode=require", "?sslmode=verify-full&sslrootcert=other", "?sslmode=verify-full&host=other"]) {
+    "?sslmode=verify-full&sslmode=require", "?sslmode=verify-full&sslrootcert=",
+    "?sslmode=verify-full&sslrootcert=/a&sslrootcert=/b", "?sslmode=verify-full&host=other"]) {
     assert.throws(() => loadConfig({
       ...env, FILEDECK_POSTGRES_URL_FILE: undefined, FILEDECK_POSTGRES_URL: postgresUrl.split("?")[0] + query,
     }), (error: Error) => /sslmode=verify-full/.test(error.message) && !error.message.includes("example%21"));
   }
+  const withRootCert = loadConfig({
+    ...env, FILEDECK_POSTGRES_URL_FILE: undefined,
+    FILEDECK_POSTGRES_URL: postgresUrl + "&sslrootcert=/etc/postgres-ca/ca.crt",
+  });
+  const withRootCertOpts = createHubStore(withRootCert.hubStore, { sqlite: () => assert.fail(), postgres: (value) => value }).poolOptions();
+  assert.equal(withRootCertOpts.host, "pg.example.test");
+  assert.equal(withRootCertOpts.port, 6432);
+  assert.ok(withRootCertOpts.ssl && typeof withRootCertOpts.ssl === "object");
+  assert.equal(withRootCertOpts.ssl.rejectUnauthorized, true);
+  assert.deepEqual(withRootCertOpts.ssl.ca, Buffer.from(rootCertificates[0]!));
   assert.throws(() => loadConfig({ ...env, FILEDECK_POSTGRES_URL_FILE: undefined }), /requires a host/);
   assert.throws(() => loadConfig({ ...env, FILEDECK_POSTGRES_URL: postgresUrl }), /Set only one/);
   assert.throws(() => loadConfig({ ...env, FILEDECK_POSTGRES_CA_FILE: file("url") }), /PEM CA certificate/);

@@ -41,8 +41,15 @@ export class PostgresConnection {
     let host: string, port: number, user: string, password: string, database: string;
     try {
       const parsed = new URL(url ?? "");
+      const params = [...parsed.searchParams];
+      const sslmodeParams = params.filter(([k]) => k === "sslmode");
+      const sslrootcertParams = params.filter(([k]) => k === "sslrootcert");
+      const hasOnlyAllowedParams = params.every(([k]) => k === "sslmode" || k === "sslrootcert");
       if (!["postgresql:", "postgres:"].includes(parsed.protocol) || parsed.hash ||
-        [...parsed.searchParams].length !== 1 || parsed.searchParams.get("sslmode") !== "verify-full") {
+        !hasOnlyAllowedParams ||
+        sslmodeParams.length !== 1 || sslmodeParams[0]![1] !== "verify-full" ||
+        sslrootcertParams.length > 1 ||
+        (sslrootcertParams.length === 1 && !sslrootcertParams[0]![1])) {
         throw new Error();
       }
       host = parsed.hostname.replace(/^\[|\]$/g, "");
@@ -54,7 +61,7 @@ export class PostgresConnection {
         /[\s%/\\,]/.test(host) || database.includes("/") ||
         [user, password, database].some((value) => value.includes("\0"))) throw new Error();
     } catch {
-      throw new Error(`${key} requires a host, login, password, database and sslmode=verify-full as its only parameter`);
+      throw new Error(`${key} requires a host, login, password, database and sslmode=verify-full (optional sslrootcert is ignored in favour of FILEDECK_POSTGRES_CA_FILE)`);
     }
     let ca: Buffer;
     try {

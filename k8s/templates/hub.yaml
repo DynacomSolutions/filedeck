@@ -20,8 +20,18 @@
 {{- if and $ha $sc.enabled }}
 {{- fail "auth.tailscale.sidecar.enabled must be false when hub.replicas >= 2" }}
 {{- end }}
-{{- if and $postgres (not (and $store.postgres.urlSecret.name $store.postgres.urlSecret.key $store.postgres.caSecret.name $store.postgres.caSecret.key)) }}
-{{- fail "Postgres requires a name and key in both hub.store.postgres.urlSecret and hub.store.postgres.caSecret" }}
+{{- $pgCaSecret := default dict $store.postgres.caSecret }}
+{{- $pgCaConfigMap := default dict $store.postgres.caConfigMap }}
+{{- $hasPgCaSecret := or $pgCaSecret.name $pgCaSecret.key }}
+{{- $hasPgCaConfigMap := or $pgCaConfigMap.name $pgCaConfigMap.key }}
+{{- if and $postgres (not (and $store.postgres.urlSecret.name $store.postgres.urlSecret.key)) }}
+{{- fail "Postgres requires a name and key in hub.store.postgres.urlSecret" }}
+{{- end }}
+{{- if and $postgres $hasPgCaSecret $hasPgCaConfigMap }}
+{{- fail "Postgres CA must set either hub.store.postgres.caSecret or hub.store.postgres.caConfigMap, not both" }}
+{{- end }}
+{{- if and $postgres (not (or (and $pgCaSecret.name $pgCaSecret.key) (and $pgCaConfigMap.name $pgCaConfigMap.key))) }}
+{{- fail "Postgres requires a name and key in either hub.store.postgres.caSecret or hub.store.postgres.caConfigMap" }}
 {{- end }}
 {{- $hostname := "kubernetes.io/hostname" }}
 {{- $hubSelector := dict "matchLabels" (dict "app.kubernetes.io/name" (include "filedeck.name" .) "app.kubernetes.io/component" "hub") }}
@@ -717,11 +727,19 @@ spec:
                   items:
                     - key: {{ $store.postgres.urlSecret.key | quote }}
                       path: url
-              - secret:
-                  name: {{ $store.postgres.caSecret.name | quote }}
+              {{- if $hasPgCaConfigMap }}
+              - configMap:
+                  name: {{ $pgCaConfigMap.name | quote }}
                   items:
-                    - key: {{ $store.postgres.caSecret.key | quote }}
+                    - key: {{ $pgCaConfigMap.key | quote }}
                       path: ca.crt
+              {{- else }}
+              - secret:
+                  name: {{ $pgCaSecret.name | quote }}
+                  items:
+                    - key: {{ $pgCaSecret.key | quote }}
+                      path: ca.crt
+              {{- end }}
         {{- else }}
         - name: vault
           persistentVolumeClaim:
